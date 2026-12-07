@@ -107,11 +107,14 @@ test('replacement skips partial and translated words and can replace all occurre
   ];
   const element = { contains: node => nodes.includes(node), setAttribute() {} };
   let inserted = 0;
+  let walks = 0;
   const context = {
     SKIP_TAGS: [], SKIP_CLASSES: [],
+    Node: { TEXT_NODE: 3 },
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     document: {
       createTreeWalker(root, type, filter) {
+        walks++;
         const accepted = nodes.filter(node => filter.acceptNode(node) === 1);
         let index = 0;
         return { nextNode: () => accepted[index++] || null };
@@ -123,11 +126,11 @@ test('replacement skips partial and translated words and can replace all occurre
           setEnd(n, position) { end = position; },
           toString() { return node.textContent.slice(start, end); },
           deleteContents() {},
-          insertNode() {
-            const index = nodes.indexOf(node);
-            nodes.splice(index, 1,
-              { parentElement: parent, textContent: node.textContent.slice(0, start) },
-              { parentElement: parent, textContent: node.textContent.slice(end) });
+          insertNode(wrapper) {
+            const after = { nodeType: 3, parentElement: parent, textContent: node.textContent.slice(end) };
+            node.textContent = node.textContent.slice(0, start);
+            wrapper.nextSibling = after;
+            nodes.splice(nodes.indexOf(node) + 1, 0, wrapper, after);
             inserted++;
           }
         };
@@ -139,6 +142,7 @@ test('replacement skips partial and translated words and can replace all occurre
   vm.runInNewContext(matcher + replacement + '\nthis.apply = applyReplacements;', context);
   assert.equal(context.apply(element, [{ original: 'cat', translation: '猫' }], true), 2);
   assert.equal(inserted, 2);
+  assert.equal(walks, 1);
   assert.equal(nodes[0].textContent, 'concatenate ');
 });
 
@@ -257,4 +261,27 @@ test('memorized words can be removed regardless of letter case', async () => {
   assert.equal(await context.add('apple'), false);
   await context.remove('apple');
   assert.equal(context.config.memorizeList.length, 0);
+});
+
+test('site rules match exact domains and subdomains only', () => {
+  const context = {};
+  vm.runInNewContext(section('  function normalizeSiteRule(', '  function shouldProcessSite(') + '\nthis.matches = hostnameMatchesSite;', context);
+  assert.equal(context.matches('x.com', 'x.com'), true);
+  assert.equal(context.matches('mobile.x.com', 'x.com'), true);
+  assert.equal(context.matches('netflix.com', 'x.com'), false);
+  assert.equal(context.matches('www.example.com', 'https://Example.com/path'), true);
+  assert.equal(context.matches('docs.example.com', '*.example.com'), true);
+  assert.equal(context.matches('example.com', ''), false);
+});
+
+test('combined word pattern prefers longer phrases and respects word boundaries', () => {
+  const context = {};
+  vm.runInNewContext(matcher + '\nthis.wordsPattern = wordsPattern;', context);
+  const found = [];
+  const text = 'Machine learning helps learners; 机器学习很有趣';
+  const pattern = context.wordsPattern(['learn', 'machine learning', '机器'], 'giu');
+  for (const match of text.matchAll(pattern)) {
+    found.push(match[0].slice((match[1] || '').length));
+  }
+  assert.deepEqual(found, ['Machine learning', '机器']);
 });

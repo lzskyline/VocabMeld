@@ -94,7 +94,7 @@
   left: 50% !important;
   transform: translateX(-50%) translateY(100px) !important;
   opacity: 0 !important;
-  transition: all 0.3s ease !important;
+  transition: transform 0.3s ease, opacity 0.3s ease !important;
 }
 
 .vocabmeld-toast-show {
@@ -269,7 +269,7 @@
   background: #334155 !important;
   border-radius: 6px !important;
   cursor: pointer !important;
-  transition: all 0.2s ease !important;
+  transition: background-color 0.2s ease, color 0.2s ease !important;
 }
 
 .vocabmeld-tooltip .vocabmeld-tooltip-phonetic:hover {
@@ -326,7 +326,7 @@
   background: #334155 !important;
   color: #94a3b8 !important;
   cursor: pointer !important;
-  transition: all 0.2s ease !important;
+  transition: background-color 0.2s ease, color 0.2s ease !important;
 }
 
 .vocabmeld-tooltip .vocabmeld-tooltip-btn:hover {
@@ -515,5 +515,19 @@
   
   .vocabmeld-translated .vocabmeld-original {
     display: none;
+  }
+}
+
+/* 尊重系统“减少动态效果”设置 */
+@media (prefers-reduced-motion: reduce) {
+  [data-vocabmeld-loading="true"]::after {
+    animation: none !important;
+  }
+
+  .vocabmeld-toast,
+  .vocabmeld-add-memorize,
+  .vocabmeld-tooltip .vocabmeld-tooltip-phonetic,
+  .vocabmeld-tooltip .vocabmeld-tooltip-btn {
+    transition: none !important;
   }
 }

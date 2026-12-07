@@ -6,6 +6,44 @@
 // 多节点轮询状态
 let endpointRoundRobin = 0;
 
+const API_TIMEOUT_MS = 60000;
+const DICTIONARY_TIMEOUT_MS = 15000;
+// fetchProxy 只允许访问词典接口，避免被用作任意请求代理
+const FETCH_PROXY_ALLOWED_HOSTS = new Set(['dict.youdao.com', 'en.wiktionary.org']);
+
+function getLocalDateString(date = new Date()) {
+  const pad = value => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+// 带超时的 fetch，避免请求无限挂起
+async function fetchWithTimeout(url, options = {}, timeoutMs = API_TIMEOUT_MS) {
+  try {
+    return await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+  } catch (error) {
+    if (error?.name === 'TimeoutError') {
+      throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+    }
+    throw error;
+  }
+}
+
+function isAllowedProxyUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && FETCH_PROXY_ALLOWED_HOSTS.has(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function sendMessageToTab(tabId, message) {
+  if (tabId == null) return;
+  chrome.tabs.sendMessage(tabId, message).catch(() => {
+    console.log('[VocabMeld] Content script not available in this tab');
+  });
+}
+
 // 检测是否是 Gemini API
 function isGeminiApi(endpoint) {
   return endpoint.includes('generativelanguage.googleapis.com');
@@ -31,8 +69,8 @@ function convertToGeminiFormat(body) {
   const geminiBody = {
     contents,
     generationConfig: {
-      temperature: body.temperature || 0.3,
-      maxOutputTokens: body.max_tokens || 8192
+      temperature: body.temperature ?? 0.3,
+      maxOutputTokens: body.max_tokens ?? 8192
     }
   };
 
@@ -151,6 +189,21 @@ async function recordEndpointUsage(endpointId) {
   });
 }
 
+// 串行化“选择节点 + 记录用量”，避免并发请求同时读写用量导致超出 QPM 限制
+let endpointLock = Promise.resolve();
+
+function acquireEndpoint(triedEndpoints) {
+  const run = endpointLock.then(async () => {
+    const { available } = await getAvailableEndpoints();
+    const remaining = available.filter(ep => !triedEndpoints.has(ep.id));
+    const endpoint = selectNextEndpoint(remaining);
+    if (endpoint) await recordEndpointUsage(endpoint.id);
+    return endpoint;
+  });
+  endpointLock = run.catch(() => {});
+  return run;
+}
+
 // 带重试和节点切换的 API 调用
 async function callApiWithRetry(body, maxRetries = 3, debugText = '') {
   let lastError = null;
@@ -161,27 +214,14 @@ async function callApiWithRetry(body, maxRetries = 3, debugText = '') {
   console.log(`[VocabMeld] translateText start ${new Date().toISOString()} ${textPreview}...`);
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
-    const { available } = await getAvailableEndpoints();
-
-    // 过滤掉已尝试失败的节点
-    const remaining = available.filter(ep => !triedEndpoints.has(ep.id));
-
-    if (remaining.length === 0) {
-      // 所有节点都已尝试或不可用
+    // 选择未尝试失败且未超过速率限制的节点，并记录使用
+    const endpoint = await acquireEndpoint(triedEndpoints);
+    if (!endpoint) {
       console.log(`[VocabMeld] translateText end ${new Date().toISOString()} [FAILED] 没有可用节点`);
       throw lastError || new Error('没有可用的 API 节点');
     }
 
-    const endpoint = selectNextEndpoint(remaining);
-    if (!endpoint) {
-      console.log(`[VocabMeld] translateText end ${new Date().toISOString()} [FAILED] 没有可用节点`);
-      throw new Error('没有可用的 API 节点');
-    }
-
     try {
-      // 记录使用
-      await recordEndpointUsage(endpoint.id);
-
       console.log(`[VocabMeld] 使用节点: ${endpoint.name} (${endpoint.id}), 尝试 ${attempt + 1}/${maxRetries}`);
 
       const result = await callApi(
@@ -230,7 +270,7 @@ chrome.runtime.onInstalled.addListener((details) => {
       allowedSites: [],
       totalWords: 0,
       todayWords: 0,
-      lastResetDate: new Date().toISOString().split('T')[0],
+      lastResetDate: getLocalDateString(),
       cacheHits: 0,
       cacheMisses: 0
     });
@@ -316,14 +356,14 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   }
   
   if (info.menuItemId === 'vocabmeld-process-page') {
-    chrome.tabs.sendMessage(tab.id, { action: 'processPage' });
+    sendMessageToTab(tab?.id, { action: 'processPage' });
   }
 });
 
 // 快捷键处理
 chrome.commands.onCommand.addListener((command, tab) => {
   if (command === 'toggle-translation') {
-    chrome.tabs.sendMessage(tab.id, { action: 'processPage' });
+    sendMessageToTab(tab?.id, { action: 'processPage' });
   }
 });
 
@@ -419,7 +459,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   
   // 通用 fetch 代理（用于第三方 API，避免 CORS）
   if (message.action === 'fetchProxy') {
-    fetch(message.url)
+    if (!isAllowedProxyUrl(message.url)) {
+      sendResponse({ success: false, error: 'URL not allowed' });
+      return false;
+    }
+    fetchWithTimeout(message.url, {}, DICTIONARY_TIMEOUT_MS)
       .then(response => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.json();
@@ -438,7 +482,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // 从 local 获取词汇列表
       chrome.storage.local.get(['learnedWords', 'memorizeList'], (localResult) => {
         // 检查是否需要重置今日统计
-        const today = new Date().toISOString().split('T')[0];
+        const today = getLocalDateString();
         if (syncResult.lastResetDate !== today) {
           syncResult.todayWords = 0;
           syncResult.lastResetDate = today;
@@ -510,7 +554,7 @@ async function callApi(endpoint, apiKey, body) {
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
-  const response = await fetch(endpoint, {
+  const response = await fetchWithTimeout(endpoint, {
     method: 'POST',
     headers,
     body: JSON.stringify(body)
@@ -526,13 +570,12 @@ async function callApi(endpoint, apiKey, body) {
 
 // Gemini API 调用
 async function callGeminiApi(endpoint, apiKey, body) {
-  // Gemini 使用 URL 参数传递 API Key
-  const url = `${endpoint}?key=${apiKey}`;
   const geminiBody = convertToGeminiFormat(body);
 
-  const response = await fetch(url, {
+  // 通过请求头传递 API Key，避免密钥出现在 URL 和日志中
+  const response = await fetchWithTimeout(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
     body: JSON.stringify(geminiBody)
   });
 
@@ -556,7 +599,7 @@ async function testApiConnection(endpoint, apiKey, model) {
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
-    const response = await fetch(endpoint, {
+    const response = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -586,10 +629,9 @@ async function testApiConnection(endpoint, apiKey, model) {
 // 测试 Gemini API 连接
 async function testGeminiApiConnection(endpoint, apiKey) {
   try {
-    const url = `${endpoint}?key=${apiKey}`;
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         contents: [{ parts: [{ text: 'Say OK' }] }],
         generationConfig: { maxOutputTokens: 10 }
@@ -611,18 +653,5 @@ async function testGeminiApiConnection(endpoint, apiKey) {
     return { success: false, message: error.message };
   }
 }
-
-// 扩展图标点击（如果没有 popup）
-chrome.action.onClicked.addListener((tab) => {
-  // 由于我们有 popup，这个不会被触发
-  // 但保留以防万一
-});
-
-// 标签页更新时检查是否需要注入脚本
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'complete' && tab.url?.startsWith('http')) {
-    // 可以在这里做额外的初始化
-  }
-});
 
 console.log('[VocabMeld] Background script loaded');

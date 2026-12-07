@@ -121,11 +121,19 @@
     return hash.toString(36);
   }
 
-  function debounce(func, wait) {
+  // maxWait：持续触发时最多等待多久必须执行一次，避免在频繁变化的页面上永远不执行
+  function debounce(func, wait, maxWait = 0) {
     let timeout;
+    let firstCallAt = 0;
     return (...args) => {
+      const now = Date.now();
+      if (!firstCallAt) firstCallAt = now;
       clearTimeout(timeout);
-      timeout = setTimeout(() => func.apply(this, args), wait);
+      const delay = maxWait ? Math.max(0, Math.min(wait, firstCallAt + maxWait - now)) : wait;
+      timeout = setTimeout(() => {
+        firstCallAt = 0;
+        func.apply(this, args);
+      }, delay);
     };
   }
 
@@ -160,6 +168,11 @@
     return isNativeLanguage(detectLanguage(original), config.nativeLanguage)
       ? (translation || original)
       : original;
+  }
+
+  function isValidTranslationItem(item) {
+    return typeof item?.original === 'string' && item.original.trim() !== '' &&
+      typeof item.translation === 'string' && item.translation.trim() !== '';
   }
 
   function isCodeText(text) {
@@ -398,38 +411,88 @@
     }
   }
 
+  let wordCacheLoaded = false;
+  let wordCacheLoadPromise = null;
+  const dirtyWordCacheKeys = new Set(); // 本标签页新增/更新、尚未持久化的缓存键
+  let wordCacheSaveChain = Promise.resolve();
+
+  function toWordCacheEntry(item) {
+    return {
+      translation: item.translation,
+      phonetic: item.phonetic || '',
+      difficulty: item.difficulty || 'B1'
+    };
+  }
+
   async function loadWordCache() {
     return new Promise((resolve) => {
       chrome.storage.local.get('vocabmeld_word_cache', (result) => {
         const cached = result.vocabmeld_word_cache;
         if (cached && Array.isArray(cached)) {
           cached.forEach(item => {
-            wordCache.set(item.key, {
-              translation: item.translation,
-              phonetic: item.phonetic,
-              difficulty: item.difficulty
-            });
+            if (item?.key) wordCache.set(item.key, toWordCacheEntry(item));
           });
         }
+        wordCacheLoaded = true;
         resolve(wordCache);
       });
     });
   }
 
-  async function saveWordCache() {
-    // 使用 Map 确保 key 唯一（Map 本身不会有重复 key）
-    const data = [];
-    const seenKeys = new Set();
-    for (const [key, value] of wordCache) {
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        data.push({ key, ...value });
+  function ensureWordCacheLoaded() {
+    if (wordCacheLoaded) return Promise.resolve(wordCache);
+    if (!wordCacheLoadPromise) {
+      wordCacheLoadPromise = loadWordCache().finally(() => {
+        wordCacheLoadPromise = null;
+      });
+    }
+    return wordCacheLoadPromise;
+  }
+
+  // 写入内存缓存（LRU），并标记为待持久化
+  function setWordCacheEntry(key, value) {
+    wordCache.delete(key);
+    const maxSize = config?.cacheMaxSize || DEFAULT_CACHE_MAX_SIZE;
+    while (wordCache.size >= maxSize) {
+      wordCache.delete(wordCache.keys().next().value);
+    }
+    wordCache.set(key, toWordCacheEntry(value));
+    dirtyWordCacheKeys.add(key);
+  }
+
+  // 与存储中的最新数据合并后再保存，避免多个标签页互相覆盖
+  async function persistWordCache() {
+    if (dirtyWordCacheKeys.size === 0) return;
+    const dirtyEntries = [];
+    for (const key of dirtyWordCacheKeys) {
+      if (wordCache.has(key)) dirtyEntries.push([key, wordCache.get(key)]);
+    }
+    dirtyWordCacheKeys.clear();
+
+    const stored = await new Promise(resolve => {
+      chrome.storage.local.get('vocabmeld_word_cache', result => resolve(result?.vocabmeld_word_cache));
+    });
+    const merged = new Map();
+    if (Array.isArray(stored)) {
+      for (const item of stored) {
+        if (item?.key) merged.set(item.key, toWordCacheEntry(item));
       }
     }
-    return new Promise((resolve, reject) => {
+    for (const [key, value] of dirtyEntries) {
+      merged.delete(key);
+      merged.set(key, value);
+    }
+    const maxSize = config?.cacheMaxSize || DEFAULT_CACHE_MAX_SIZE;
+    while (merged.size > maxSize) {
+      merged.delete(merged.keys().next().value);
+    }
+
+    const data = Array.from(merged, ([key, value]) => ({ key, ...value }));
+    await new Promise((resolve, reject) => {
       chrome.storage.local.set({ vocabmeld_word_cache: data }, () => {
         if (chrome.runtime.lastError) {
           console.error('[VocabMeld] Failed to save cache:', chrome.runtime.lastError);
+          dirtyEntries.forEach(([key]) => dirtyWordCacheKeys.add(key));
           reject(chrome.runtime.lastError);
         } else {
           resolve();
@@ -438,24 +501,71 @@
     });
   }
 
-  async function updateStats(stats) {
+  function saveWordCache() {
+    const run = wordCacheSaveChain.then(persistWordCache);
+    wordCacheSaveChain = run.catch(() => {});
+    return run;
+  }
+
+  // 同步其他页面（其他标签页、设置页、清空缓存）对缓存的修改
+  function syncWordCacheFromStorage(newValue) {
+    if (!Array.isArray(newValue)) {
+      wordCache.clear();
+      dirtyWordCacheKeys.clear();
+      return;
+    }
+    const storedKeys = new Set();
+    for (const item of newValue) {
+      if (!item?.key) continue;
+      storedKeys.add(item.key);
+      if (!wordCache.has(item.key)) wordCache.set(item.key, toWordCacheEntry(item));
+    }
+    for (const key of Array.from(wordCache.keys())) {
+      if (!storedKeys.has(key) && !dirtyWordCacheKeys.has(key)) wordCache.delete(key);
+    }
+  }
+
+  function getLocalDateString(date = new Date()) {
+    const pad = value => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  // 统计数据先在内存中累加，再合并写入 sync，降低写入频率（sync 有写入配额）
+  const STATS_FLUSH_DELAY_MS = 2000;
+  const pendingStats = { newWords: 0, cacheHits: 0, cacheMisses: 0 };
+  let statsFlushTimer = null;
+
+  function flushStats() {
+    statsFlushTimer = null;
+    const delta = { ...pendingStats };
+    pendingStats.newWords = 0;
+    pendingStats.cacheHits = 0;
+    pendingStats.cacheMisses = 0;
+    if (!delta.newWords && !delta.cacheHits && !delta.cacheMisses) return Promise.resolve();
+
     return new Promise((resolve) => {
       chrome.storage.sync.get(['totalWords', 'todayWords', 'lastResetDate', 'cacheHits', 'cacheMisses'], (current) => {
-        const today = new Date().toISOString().split('T')[0];
-        if (current.lastResetDate !== today) {
-          current.todayWords = 0;
-          current.lastResetDate = today;
-        }
+        const today = getLocalDateString();
+        const todayWords = current.lastResetDate === today ? (current.todayWords || 0) : 0;
         const updated = {
-          totalWords: (current.totalWords || 0) + (stats.newWords || 0),
-          todayWords: (current.todayWords || 0) + (stats.newWords || 0),
+          totalWords: (current.totalWords || 0) + delta.newWords,
+          todayWords: todayWords + delta.newWords,
           lastResetDate: today,
-          cacheHits: (current.cacheHits || 0) + (stats.cacheHits || 0),
-          cacheMisses: (current.cacheMisses || 0) + (stats.cacheMisses || 0)
+          cacheHits: (current.cacheHits || 0) + delta.cacheHits,
+          cacheMisses: (current.cacheMisses || 0) + delta.cacheMisses
         };
         chrome.storage.sync.set(updated, () => resolve(updated));
       });
     });
+  }
+
+  function updateStats(stats) {
+    pendingStats.newWords += stats.newWords || 0;
+    pendingStats.cacheHits += stats.cacheHits || 0;
+    pendingStats.cacheMisses += stats.cacheMisses || 0;
+    if (!statsFlushTimer) {
+      statsFlushTimer = setTimeout(flushStats, STATS_FLUSH_DELAY_MS);
+    }
   }
 
   async function addToWhitelist(original, translation, difficulty) {
@@ -629,42 +739,6 @@
 
   const MAX_SEGMENTS_PER_BATCH = 20; // 每批最多处理的段落数
 
-  function getPageSegments(viewportOnly = false, margin = 500) {
-    const segments = [];
-    let viewportTop = 0, viewportBottom = Infinity;
-    
-    if (viewportOnly) {
-      viewportTop = window.scrollY - margin;
-      viewportBottom = window.scrollY + window.innerHeight + margin;
-    }
-
-    const containers = findTextContainers(document.body);
-
-    for (const container of containers) {
-      // 已达到批次上限，停止添加
-      if (segments.length >= MAX_SEGMENTS_PER_BATCH) break;
-
-      if (viewportOnly) {
-        const rect = container.getBoundingClientRect();
-        const elementTop = rect.top + window.scrollY;
-        const elementBottom = rect.bottom + window.scrollY;
-        if (elementBottom < viewportTop || elementTop > viewportBottom) continue;
-      }
-
-      const text = getTextContent(container);
-      if (!text || text.length < 50) continue;
-      if (isCodeText(text)) continue;
-
-      const path = getElementPath(container);
-      const fingerprint = generateFingerprint(text, path);
-      if (processedFingerprints.has(fingerprint)) continue;
-
-      segments.push({ element: container, text: text.slice(0, 2000), fingerprint, path });
-    }
-
-    return segments;
-  }
-
   // ============ 文本替换 ============
   function createReplacementElement(original, translation, phonetic, difficulty) {
     const wrapper = document.createElement('span');
@@ -762,19 +836,21 @@
 
     // 按位置从后往前排序，避免位置偏移问题
     const sortedReplacements = [...replacements].sort((a, b) => (b.position || 0) - (a.position || 0));
+    // 只遍历一次（读取 offsetParent 会触发布局），替换后增量维护节点列表，避免反复强制重排
+    const textNodes = getTextNodes();
 
     for (const replacement of sortedReplacements) {
       const { original, translation, phonetic, difficulty } = replacement;
       if (!original) continue;
       const lowerOriginal = original.toLowerCase();
+      const pattern = targetWordPattern(original);
 
       let replaced;
       do {
         replaced = false;
-        // 每次替换后重新获取文本节点，因为DOM结构已改变
-        const textNodes = getTextNodes();
 
-        for (const textNode of textNodes) {
+        for (let i = 0; i < textNodes.length; i++) {
+          const textNode = textNodes[i];
           if (!textNode.parentElement || !element.contains(textNode)) {
             continue;
           }
@@ -782,7 +858,7 @@
           const text = textNode.textContent;
           if (!text.toLowerCase().includes(lowerOriginal)) continue;
 
-          const match = targetWordPattern(original).exec(text);
+          const match = pattern.exec(text);
           if (!match) continue;
           const startIndex = match.index + (match[1]?.length || 0);
 
@@ -797,6 +873,11 @@
             const wrapper = createReplacementElement(original, translation, phonetic, difficulty);
             range.deleteContents();
             range.insertNode(wrapper);
+            // insertNode 会拆分文本节点：原节点保留前半段，后半段成为 wrapper 的下一个兄弟节点
+            const remainder = wrapper.nextSibling;
+            if (remainder?.nodeType === Node.TEXT_NODE && !textNodes.includes(remainder)) {
+              textNodes.splice(i + 1, 0, remainder);
+            }
             count++;
             replaced = true;
             break;
@@ -844,9 +925,7 @@
     }
 
     // 确保缓存已加载
-    if (wordCache.size === 0) {
-      await loadWordCache();
-    }
+    await ensureWordCacheLoaded();
 
     const detectedLang = detectLanguage(text);
     const isNative = isNativeLanguage(detectedLang, config.nativeLanguage);
@@ -1071,6 +1150,7 @@ ${filteredText}
           const jsonMatch = content.match(/\[[\s\S]*\]/);
           if (jsonMatch) allResults = JSON.parse(jsonMatch[0]);
         }
+        allResults = Array.isArray(allResults) ? allResults.filter(isValidTranslationItem) : [];
 
         // 先缓存所有词汇（包括所有难度级别），供不同难度设置的用户使用
         // 过滤掉2字以下的中文词汇和小于5个字符的英文单词（避免简单词影响语境）
@@ -1086,24 +1166,7 @@ ${filteredText}
             continue; // 跳过小于5个字符的英文单词
           }
           
-          const key = `${item.original.toLowerCase()}:${sourceLang}:${targetLang}`;
-          // 如果已存在，先删除（LRU）
-          if (wordCache.has(key)) {
-            wordCache.delete(key);
-          }
-          
-          // 如果达到上限，删除最早的项
-          while (wordCache.size >= (config?.cacheMaxSize || DEFAULT_CACHE_MAX_SIZE)) {
-            const firstKey = wordCache.keys().next().value;
-            wordCache.delete(firstKey);
-          }
-          
-          // 添加新项
-          wordCache.set(key, {
-            translation: item.translation,
-            phonetic: item.phonetic || '',
-            difficulty: item.difficulty || 'B1'
-          });
+          setWordCacheEntry(`${item.original.toLowerCase()}:${sourceLang}:${targetLang}`, item);
         }
         // 确保缓存保存完成
         await saveWordCache();
@@ -1127,7 +1190,7 @@ ${filteredText}
         });
 
         // 更新统计
-        updateStats({ newWords: filteredResults.length, cacheHits: cached.length, cacheMisses: 1 });
+        updateStats({ newWords: filteredResults.length, cacheMisses: 1 });
 
         // 修正 AI 返回结果的位置（从过滤文本映射回原始文本）
         const correctedResults = filteredResults.map(result => {
@@ -1266,6 +1329,7 @@ ${uncached.join(', ')}
           const jsonMatch = content.match(/\[[\s\S]*\]/);
           if (jsonMatch) apiResults = JSON.parse(jsonMatch[0]);
         }
+        apiResults = Array.isArray(apiResults) ? apiResults.filter(isValidTranslationItem) : [];
 
         // 缓存结果（复用统一流程，实现LRU淘汰）
         // 过滤掉2字以下的中文词汇和小于5个字符的英文单词（避免简单词影响语境）
@@ -1281,24 +1345,7 @@ ${uncached.join(', ')}
             continue; // 跳过小于5个字符的英文单词
           }
           
-          const key = `${item.original.toLowerCase()}:${sourceLang}:${targetLang}`;
-          // 如果已存在，先删除（LRU）
-          if (wordCache.has(key)) {
-            wordCache.delete(key);
-          }
-          
-          // 如果达到上限，删除最早的项
-          while (wordCache.size >= (config?.cacheMaxSize || DEFAULT_CACHE_MAX_SIZE)) {
-            const firstKey = wordCache.keys().next().value;
-            wordCache.delete(firstKey);
-          }
-          
-          // 添加新项
-          wordCache.set(key, {
-            translation: item.translation,
-            phonetic: item.phonetic || '',
-            difficulty: item.difficulty || 'B1'
-          });
+          setWordCacheEntry(`${item.original.toLowerCase()}:${sourceLang}:${targetLang}`, item);
         }
         // 确保缓存保存完成
         await saveWordCache();
@@ -1415,16 +1462,8 @@ ${originalWord}
         return;
       }
       
-      // 更新翻译缓存（先删除旧的，再写入新的）
-      const key = `${originalWord.toLowerCase()}:${sourceLang}:${targetLang}`;
-      if (wordCache.has(key)) {
-        wordCache.delete(key);
-      }
-      wordCache.set(key, {
-        translation: result.translation,
-        phonetic: result.phonetic || '',
-        difficulty: result.difficulty || 'B1'
-      });
+      // 更新翻译缓存
+      setWordCacheEntry(`${originalWord.toLowerCase()}:${sourceLang}:${targetLang}`, result);
       await saveWordCache();
       
       // 清除旧的词典缓存并重新获取
@@ -1472,12 +1511,30 @@ ${originalWord}
     );
   }
 
+  // 将多个词合并为一个正则（长词优先），避免逐词编译和匹配；第 1 个捕获组为非 CJK 词前的边界字符
+  function wordsPattern(words, flags = 'iu') {
+    const isCjk = word => /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(word);
+    const escape = word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const unique = [...new Set(words.filter(Boolean))].sort((a, b) => b.length - a.length);
+    const cjkWords = unique.filter(isCjk).map(escape);
+    const otherWords = unique.filter(word => !isCjk(word)).map(escape);
+    const parts = [];
+    if (otherWords.length) {
+      parts.push(`(^|[^\\p{L}\\p{M}\\p{N}_])(?:${otherWords.join('|')})(?=$|[^\\p{L}\\p{M}\\p{N}_])`);
+    }
+    if (cjkWords.length) {
+      parts.push(`(?:${cjkWords.join('|')})`);
+    }
+    return parts.length ? new RegExp(parts.join('|'), flags) : null;
+  }
+
   async function processSpecificWords(targetWords) {
     if (!config?.enabled || !targetWords?.length) {
       return 0;
     }
 
-    const targetPatterns = targetWords.filter(Boolean).map(word => targetWordPattern(word));
+    const combinedPattern = wordsPattern(targetWords);
+    if (!combinedPattern) return 0;
     let processed = 0;
 
     // 查找页面中包含目标单词的文本节点（包括已处理过的容器）
@@ -1522,9 +1579,7 @@ ${originalWord}
     let node;
     while (node = walker.nextNode()) {
       const text = node.textContent;
-      const containsTarget = targetPatterns.some(pattern => pattern.test(text));
-
-      if (containsTarget) {
+      if (combinedPattern.test(text)) {
         textNodes.push(node);
       }
     }
@@ -1558,8 +1613,14 @@ ${originalWord}
       segments.push({ element: container, text: contextText });
     }
 
+    // 只翻译页面中实际出现的单词，避免把整个记忆列表发送给 API
+    const foundWords = [...new Set(targetWords.filter(Boolean))].filter(word => {
+      const pattern = targetWordPattern(word);
+      return textNodes.some(textNode => pattern.test(textNode.textContent));
+    });
+
     // 获取目标单词的翻译
-    const translations = await translateSpecificWords(targetWords);
+    const translations = await translateSpecificWords(foundWords);
 
     if (translations.length === 0) {
       return 0;
@@ -1651,7 +1712,8 @@ ${originalWord}
 
       // 收集需要处理的段落
       const segments = [];
-      const whitelistWords = new Set((config.learnedWords || []).map(w => w.original.toLowerCase()));
+      const whitelistWords = new Set((config.learnedWords || []).map(w => w.original?.toLowerCase()).filter(Boolean));
+      const whitelistPattern = wordsPattern([...whitelistWords], 'giu');
 
       for (const container of containers) {
         // 移除观察标记
@@ -1670,13 +1732,9 @@ ${originalWord}
         if (processedFingerprints.has(fingerprint)) continue;
         
         // 过滤白名单词汇
-        let filteredText = text;
-        for (const word of whitelistWords) {
-          if (!word) continue;
-          const regex = targetWordPattern(word, 'giu');
-          const isCjk = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(word);
-          filteredText = filteredText.replace(regex, (...args) => isCjk ? '' : args[1]);
-        }
+        const filteredText = whitelistPattern
+          ? text.replace(whitelistPattern, (match, boundary) => boundary || '')
+          : text;
         
         if (filteredText.trim().length >= 20) {
           container.setAttribute('data-vocabmeld-processing', 'true');
@@ -1786,21 +1844,32 @@ ${originalWord}
     return rect.bottom >= -margin && rect.top <= viewportHeight + margin;
   }
 
+  // 将用户输入的站点规则规范化为域名（支持 https://、路径、*.前缀）
+  function normalizeSiteRule(rule) {
+    return String(rule || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+      .replace(/[/?#].*$/, '')
+      .replace(/:\d+$/, '')
+      .replace(/^\*?\./, '');
+  }
+
+  // 精确匹配域名或其子域名，避免 x.com 误匹配 netflix.com
+  function hostnameMatchesSite(hostname, rule) {
+    const domain = normalizeSiteRule(rule);
+    if (!domain) return false;
+    const host = String(hostname || '').toLowerCase();
+    return host === domain || host.endsWith(`.${domain}`);
+  }
+
   // 检查站点是否应该被处理
   function shouldProcessSite() {
     const hostname = window.location.hostname;
     if (config.siteMode === 'all') {
-      // 所有网站模式：检查是否在排除列表中
-      if (config.excludedSites?.some(domain => hostname.includes(domain))) {
-        return false;
-      }
-    } else {
-      // 仅指定网站模式：检查是否在允许列表中
-      if (!config.allowedSites?.some(domain => hostname.includes(domain))) {
-        return false;
-      }
+      return !config.excludedSites?.some(rule => hostnameMatchesSite(hostname, rule));
     }
-    return true;
+    return !!config.allowedSites?.some(rule => hostnameMatchesSite(hostname, rule));
   }
 
   // 观察页面中的文本容器
@@ -1844,21 +1913,12 @@ ${originalWord}
     if (!config?.enabled) return { processed: 0, disabled: true };
 
     // 检查站点规则
-    const hostname = window.location.hostname;
-    if (config.siteMode === 'all') {
-      if (config.excludedSites?.some(domain => hostname.includes(domain))) {
-        return { processed: 0, excluded: true };
-      }
-    } else {
-      if (!config.allowedSites?.some(domain => hostname.includes(domain))) {
-        return { processed: 0, excluded: true };
-      }
+    if (!shouldProcessSite()) {
+      return { processed: 0, excluded: true };
     }
 
     // 确保缓存已加载
-    if (wordCache.size === 0) {
-      await loadWordCache();
-    }
+    await ensureWordCacheLoaded();
 
     // 处理记忆列表中的单词
     const memorizeWords = (config.memorizeList || []).map(w => w.word).filter(w => w && w.trim());
@@ -2199,22 +2259,34 @@ ${originalWord}
     
     const dictContainer = tooltip.querySelector('.vocabmeld-tooltip-dict');
     if (!dictContainer) return;
-    
-    let html = '';
-    for (const meaning of dictData.meanings) {
-      html += `<div class="vocabmeld-dict-entry">`;
-      // 只有当词性非空时才显示词性标签
+
+    // 词典内容来自第三方接口，必须以纯文本渲染，避免注入宿主页面
+    const fragment = document.createDocumentFragment();
+    for (const meaning of dictData.meanings || []) {
+      const entry = document.createElement('div');
+      entry.className = 'vocabmeld-dict-entry';
       if (meaning.partOfSpeech) {
-        html += `<span class="vocabmeld-dict-pos">${meaning.partOfSpeech}</span>`;
+        const pos = document.createElement('span');
+        pos.className = 'vocabmeld-dict-pos';
+        pos.textContent = meaning.partOfSpeech;
+        entry.appendChild(pos);
       }
-      html += `<ul class="vocabmeld-dict-defs">`;
-      for (const def of meaning.definitions) {
-        html += `<li>${def}</li>`;
+      const list = document.createElement('ul');
+      list.className = 'vocabmeld-dict-defs';
+      for (const def of meaning.definitions || []) {
+        const item = document.createElement('li');
+        item.textContent = def;
+        list.appendChild(item);
       }
-      html += `</ul></div>`;
+      entry.appendChild(list);
+      fragment.appendChild(entry);
     }
-    
-    dictContainer.innerHTML = html || '<div class="vocabmeld-dict-empty">暂无词典数据</div>';
+
+    if (fragment.childNodes.length > 0) {
+      dictContainer.replaceChildren(fragment);
+    } else {
+      dictContainer.innerHTML = '<div class="vocabmeld-dict-empty">暂无词典数据</div>';
+    }
   }
 
   function getTooltipPosition(elementRect, tooltipRect, viewportWidth, viewportHeight) {
@@ -2389,15 +2461,29 @@ ${originalWord}
     clearTimeout(tooltipHideTimeout);
   }
 
+  // 复用同一个 toast，避免连续提示时多个 toast 叠在同一位置
+  let toastElement = null;
+  let toastHideTimer = null;
+  let toastRemoveTimer = null;
+
   function showToast(message) {
-    const toast = document.createElement('div');
-    toast.className = 'vocabmeld-toast';
+    clearTimeout(toastHideTimer);
+    clearTimeout(toastRemoveTimer);
+    if (!toastElement || !toastElement.isConnected) {
+      toastElement = document.createElement('div');
+      toastElement.className = 'vocabmeld-toast';
+      toastElement.setAttribute('role', 'status');
+      document.body.appendChild(toastElement);
+    }
+    const toast = toastElement;
     toast.textContent = message;
-    document.body.appendChild(toast);
-    setTimeout(() => toast.classList.add('vocabmeld-toast-show'), 10);
-    setTimeout(() => {
+    requestAnimationFrame(() => toast.classList.add('vocabmeld-toast-show'));
+    toastHideTimer = setTimeout(() => {
       toast.classList.remove('vocabmeld-toast-show');
-      setTimeout(() => toast.remove(), 300);
+      toastRemoveTimer = setTimeout(() => {
+        toast.remove();
+        if (toastElement === toast) toastElement = null;
+      }, 300);
     }, 2000);
   }
 
@@ -2581,56 +2667,114 @@ ${originalWord}
     }, 300);
     window.addEventListener('scroll', handleScroll, { passive: true });
 
-    // 监听 DOM 变化，观察新增的文本容器
-    const mutationObserver = new MutationObserver(debounce(() => {
+    // 监听 DOM 变化，观察新增的文本容器（忽略插件自身产生的变化，避免替换后反复全页扫描）
+    const OWN_UI_SELECTOR = '.vocabmeld-tooltip, .vocabmeld-selection-popup, .vocabmeld-toast';
+    const isOwnElement = node => Array.from(node.classList || []).some(cls => cls.startsWith('vocabmeld-'));
+    const isOwnAddedNode = (node) => {
+      if (node.nodeType === Node.ELEMENT_NODE) return isOwnElement(node);
+      if (node.nodeType === Node.TEXT_NODE) {
+        // 替换单词时 Range.insertNode 拆分出的文本节点紧邻替换元素
+        return !!(node.previousSibling?.classList?.contains('vocabmeld-translated') ||
+          node.nextSibling?.classList?.contains('vocabmeld-translated'));
+      }
+      return true;
+    };
+    const handleDomMutation = debounce(() => {
       if (config?.autoProcess && config?.enabled) {
         observeTextContainers();
       }
-    }, 500));
+    }, 500, 2000);
+    const mutationObserver = new MutationObserver((mutations) => {
+      const hasPageChange = mutations.some(mutation =>
+        mutation.addedNodes.length > 0 &&
+        !mutation.target.closest?.(OWN_UI_SELECTOR) &&
+        Array.from(mutation.addedNodes).some(node => !isOwnAddedNode(node))
+      );
+      if (hasPageChange) handleDomMutation();
+    });
     
     mutationObserver.observe(document.body, {
       childList: true,
       subtree: true
     });
 
-    // 监听配置变化
-    chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName === 'sync') {
-        loadConfig().then(() => {
-          if (changes.enabled?.newValue === false) {
-            restoreAll();
-          }
-          // 主题变化时更新 UI
-          if (changes.theme) {
-            updateUITheme();
-          }
-          // 难度、强度、样式或处理模式变化时，需要重新处理页面
-          if (changes.difficultyRange || changes.difficultyLevel || changes.intensity || changes.translationStyle || changes.processMode) {
-            restoreAll(); // 先恢复页面（会清除 processedFingerprints）
-            if (config.enabled) {
-              processPage(); // 重新处理
-            }
-          }
-          // 记忆列表变化时，处理新添加的单词
-          if (changes.memorizeList) {
-            const oldList = changes.memorizeList.oldValue || [];
-            const newList = changes.memorizeList.newValue || [];
-            // 找出新添加的单词
-            const oldWords = new Set(oldList.map(w => w.word.toLowerCase()));
-            const newWords = newList
-              .filter(w => !oldWords.has(w.word.toLowerCase()))
-              .map(w => w.word);
-            
-              if (newWords.length > 0 && config.enabled) {
-                // 延迟处理，确保DOM已更新
-                setTimeout(() => {
-                  processSpecificWords(newWords);
-                }, 200);
-              }
-          }
-        });
+    // 页面隐藏时立即写入尚未保存的统计数据
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && statsFlushTimer) {
+        clearTimeout(statsFlushTimer);
+        flushStats();
       }
     });
+
+    // 监听配置变化
+    const STATS_KEYS = new Set(['totalWords', 'todayWords', 'lastResetDate', 'cacheHits', 'cacheMisses']);
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local') {
+        handleLocalStorageChange(changes);
+        return;
+      }
+      if (areaName !== 'sync') return;
+      // 统计数据频繁写入，不需要重新加载配置
+      if (Object.keys(changes).every(key => STATS_KEYS.has(key))) return;
+
+      const wasSiteAllowed = config ? shouldProcessSite() : true;
+      loadConfig().then(() => {
+        if (changes.enabled?.newValue === false) {
+          restoreAll();
+          return;
+        }
+        // 主题变化时更新 UI
+        if (changes.theme) {
+          updateUITheme();
+        }
+        const isSiteAllowed = shouldProcessSite();
+        if (changes.siteMode || changes.excludedSites || changes.allowedSites) {
+          if (wasSiteAllowed && !isSiteAllowed) {
+            restoreAll();
+            return;
+          }
+        }
+        // 难度、强度、样式或处理模式变化时，需要重新处理页面
+        if (changes.difficultyRange || changes.difficultyLevel || changes.intensity || changes.translationStyle || changes.processMode) {
+          restoreAll(); // 先恢复页面（会清除 processedFingerprints）
+          if (config.enabled) {
+            processPage(); // 重新处理
+          }
+          return;
+        }
+        const becameEnabled = changes.enabled?.newValue === true && changes.enabled?.oldValue === false;
+        const becameAllowed = !wasSiteAllowed && isSiteAllowed;
+        if ((becameEnabled || becameAllowed) && config.enabled && config.autoProcess) {
+          processPage();
+        }
+      });
+    });
+
+    // 词汇列表和缓存存储在 local 中，需要单独同步（其他标签页、设置页的修改）
+    function handleLocalStorageChange(changes) {
+      if (!config) return;
+      if (changes.vocabmeld_word_cache) {
+        syncWordCacheFromStorage(changes.vocabmeld_word_cache.newValue);
+      }
+      if (changes.learnedWords) {
+        const previous = new Set((config.learnedWords || []).map(w => w.original?.toLowerCase()));
+        config.learnedWords = changes.learnedWords.newValue || [];
+        config.learnedWords
+          .filter(w => w.original && !previous.has(w.original.toLowerCase()))
+          .forEach(w => restoreAllSameWord(w.original));
+      }
+      if (changes.memorizeList) {
+        // 与当前内存状态比较：本标签页添加的单词已处理过，只处理其他页面新增的单词
+        const known = new Set((config.memorizeList || []).map(w => w.word?.toLowerCase()));
+        config.memorizeList = changes.memorizeList.newValue || [];
+        const newWords = config.memorizeList
+          .map(w => w.word)
+          .filter(word => word && !known.has(word.toLowerCase()));
+        if (newWords.length > 0 && config.enabled && shouldProcessSite()) {
+          processSpecificWords(newWords).catch(console.error);
+        }
+      }
+    }
 
     // 监听来自 popup 或 background 的消息
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -2678,7 +2822,7 @@ ${originalWord}
   // ============ 初始化 ============
   async function init() {
     await loadConfig();
-    await loadWordCache();
+    await ensureWordCacheLoaded();
 
     
     createTooltip();

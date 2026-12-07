@@ -22,6 +22,32 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 当前快捷键
   let currentShortcut = 'Alt+T';
 
+  // 与 content.js 保持一致：规范化站点规则，并按域名或子域名精确匹配
+  function normalizeSiteRule(rule) {
+    return String(rule || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+      .replace(/[/?#].*$/, '')
+      .replace(/:\d+$/, '')
+      .replace(/^\*?\./, '');
+  }
+
+  function hostnameMatchesSite(hostname, rule) {
+    const domain = normalizeSiteRule(rule);
+    if (!domain) return false;
+    const host = String(hostname || '').toLowerCase();
+    return host === domain || host.endsWith(`.${domain}`);
+  }
+
+  // 向标签页发送消息；页面没有内容脚本（如 chrome:// 页面）时忽略错误
+  function sendMessageToTab(tabId, message, callback) {
+    chrome.tabs.sendMessage(tabId, message, (response) => {
+      void chrome.runtime.lastError;
+      callback?.(response);
+    });
+  }
+
   // 加载快捷键配置
   async function loadShortcut() {
     try {
@@ -132,8 +158,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       // 通知内容脚本
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         if (tabs[0]) {
-          chrome.tabs.sendMessage(tabs[0].id, { 
-            action: enabled ? 'processPage' : 'restorePage' 
+          sendMessageToTab(tabs[0].id, {
+            action: enabled ? 'processPage' : 'restorePage'
           });
         }
       });
@@ -165,12 +191,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (tab) {
-        chrome.tabs.sendMessage(tab.id, { action: 'processPage' }, (response) => {
+        sendMessageToTab(tab.id, { action: 'processPage' }, () => {
           setTimeout(() => {
             resetProcessBtn();
             loadData();
           }, 1000);
         });
+      } else {
+        resetProcessBtn();
       }
     } catch (e) {
       console.error('Error processing page:', e);
@@ -232,9 +260,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       
       chrome.storage.sync.get(listKey, (result) => {
         const sites = result[listKey] || [];
-        if (sites.includes(hostname)) {
-          // 已在列表中，移除
-          const newSites = sites.filter(s => s !== hostname);
+        if (sites.some(s => hostnameMatchesSite(hostname, s))) {
+          // 已在列表中（包括通过上级域名匹配），移除所有匹配项
+          const newSites = sites.filter(s => !hostnameMatchesSite(hostname, s));
           chrome.storage.sync.set({ [listKey]: newSites }, () => {
             updateSiteBtn(false, currentSiteMode);
           });
@@ -267,7 +295,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         
         const listKey = currentSiteMode === 'all' ? 'excludedSites' : 'allowedSites';
         const sites = result[listKey] || [];
-        const isInList = sites.some(s => hostname.includes(s));
+        const isInList = sites.some(s => hostnameMatchesSite(hostname, s));
         updateSiteBtn(isInList, currentSiteMode);
       });
     } catch (e) {}

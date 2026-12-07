@@ -478,11 +478,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     wordTooltip.innerHTML = `
       <div class="word-tooltip-header">
-        <span class="word-tooltip-word">${original}</span>
-        ${difficulty ? `<span class="word-tooltip-badge">${difficulty}</span>` : ''}
+        <span class="word-tooltip-word">${escapeHtml(original)}</span>
+        ${difficulty ? `<span class="word-tooltip-badge">${escapeHtml(difficulty)}</span>` : ''}
       </div>
-      ${phonetic ? `<div class="word-tooltip-phonetic">${phonetic}</div>` : ''}
-      ${translation ? `<div class="word-tooltip-original">释义: ${translation}</div>` : ''}
+      ${phonetic ? `<div class="word-tooltip-phonetic">${escapeHtml(phonetic)}</div>` : ''}
+      ${translation ? `<div class="word-tooltip-original">释义: ${escapeHtml(translation)}</div>` : ''}
       <div class="word-tooltip-dict">
         <div class="word-tooltip-dict-loading">加载词典...</div>
       </div>
@@ -525,11 +525,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     for (const meaning of dictData.meanings) {
       html += `<div class="word-tooltip-dict-entry">`;
       if (meaning.partOfSpeech) {
-        html += `<span class="word-tooltip-dict-pos">${meaning.partOfSpeech}</span>`;
+        html += `<span class="word-tooltip-dict-pos">${escapeHtml(meaning.partOfSpeech)}</span>`;
       }
       html += `<ul class="word-tooltip-dict-defs">`;
       for (const def of meaning.definitions) {
-        html += `<li>${def}</li>`;
+        html += `<li>${escapeHtml(def)}</li>`;
       }
       html += `</ul></div>`;
     }
@@ -1402,16 +1402,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     container.innerHTML = words.map(w => `
       <div class="word-item">
-        <button class="word-speak" data-word="${w.original}" title="播放发音">
+        <button class="word-speak" data-word="${escapeHtml(w.original)}" title="播放发音">
           <svg viewBox="0 0 24 24" width="16" height="16">
             <path fill="currentColor" d="M14,3.23V5.29C16.89,6.15 19,8.83 19,12C19,15.17 16.89,17.84 14,18.7V20.77C18,19.86 21,16.28 21,12C21,7.72 18,4.14 14,3.23M16.5,12C16.5,10.23 15.5,8.71 14,7.97V16C15.5,15.29 16.5,13.76 16.5,12M3,9V15H7L12,20V4L7,9H3Z"/>
           </svg>
         </button>
-        <span class="word-original" data-original="${w.original}" data-translation="${w.word || ''}" data-phonetic="${w.phonetic || ''}" data-difficulty="${w.difficulty || ''}">${w.original}</span>
-        ${w.word ? `<span class="word-translation">${w.word}</span>` : ''}
-        ${w.difficulty ? `<span class="word-difficulty difficulty-${w.difficulty.toLowerCase()}">${w.difficulty}</span>` : ''}
-        <span class="word-date">${formatDate(w.addedAt)}</span>
-        ${type !== 'cached' ? `<button class="word-remove" data-word="${w.original}" data-type="${type}">&times;</button>` : `<button class="word-remove" data-key="${w.cacheKey || ''}" data-type="cached">&times;</button>`}
+        <span class="word-original" data-original="${escapeHtml(w.original)}" data-translation="${escapeHtml(w.word || '')}" data-phonetic="${escapeHtml(w.phonetic || '')}" data-difficulty="${escapeHtml(w.difficulty || '')}">${escapeHtml(w.original)}</span>
+        ${w.word ? `<span class="word-translation">${escapeHtml(w.word)}</span>` : ''}
+        ${w.difficulty ? `<span class="word-difficulty difficulty-${escapeHtml(String(w.difficulty).toLowerCase())}">${escapeHtml(w.difficulty)}</span>` : ''}
+        <span class="word-date">${escapeHtml(formatDate(w.addedAt))}</span>
+        ${type !== 'cached' ? `<button class="word-remove" data-word="${escapeHtml(w.original)}" data-type="${escapeHtml(type)}">&times;</button>` : `<button class="word-remove" data-key="${escapeHtml(w.cacheKey || '')}" data-type="cached">&times;</button>`}
       </div>
     `).join('');
 
@@ -2049,24 +2049,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
     }
 
-    // 搜索输入事件
-    if (elements.learnedSearchInput) {
-      elements.learnedSearchInput.addEventListener('input', () => {
-        filterLearnedWords();
-      });
-    }
+    // 搜索输入事件（防抖，避免每次按键都重新渲染整个列表）
+    const debounceSearch = (fn, delay = 150) => {
+      let timer = null;
+      return () => {
+        clearTimeout(timer);
+        timer = setTimeout(fn, delay);
+      };
+    };
 
-    if (elements.memorizeSearchInput) {
-      elements.memorizeSearchInput.addEventListener('input', () => {
-        filterMemorizeWords();
-      });
-    }
-
-    if (elements.cachedSearchInput) {
-      elements.cachedSearchInput.addEventListener('input', () => {
-        filterCachedWords();
-      });
-    }
+    elements.learnedSearchInput?.addEventListener('input', debounceSearch(filterLearnedWords));
+    elements.memorizeSearchInput?.addEventListener('input', debounceSearch(filterMemorizeWords));
+    elements.cachedSearchInput?.addEventListener('input', debounceSearch(filterCachedWords));
 
     // 难度筛选按钮事件
     elements.difficultyFilterBtns.forEach(btn => {
