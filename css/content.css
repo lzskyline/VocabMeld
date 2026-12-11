@@ -26,6 +26,20 @@
   background: rgba(99, 102, 241, 0.15);
 }
 
+/* 键盘聚焦时给出可见焦点，替换词不再只能靠悬停操作 */
+.vocabmeld-translated:focus-visible {
+  outline: 2px solid #6366f1 !important;
+  outline-offset: 2px !important;
+  border-radius: 3px !important;
+}
+
+/* 词卡内的按钮同样需要可见焦点 */
+.vocabmeld-tooltip .vocabmeld-tooltip-btn:focus-visible,
+.vocabmeld-tooltip .vocabmeld-tooltip-phonetic:focus-visible {
+  outline: 2px solid #818cf8 !important;
+  outline-offset: 2px !important;
+}
+
 [data-vocabmeld-loading="true"]::after {
   content: '' !important;
   display: inline-block !important;
@@ -240,21 +254,24 @@
 /* 难度颜色 - 与词汇管理页面一致 */
 .vocabmeld-tooltip .vocabmeld-tooltip-badge[data-difficulty="A1"] {
   background: #22c55e !important;
+  color: #17233b !important;
 }
 .vocabmeld-tooltip .vocabmeld-tooltip-badge[data-difficulty="A2"] {
-  background: #3b82f6 !important;
+  background: #1d4ed8 !important;
 }
 .vocabmeld-tooltip .vocabmeld-tooltip-badge[data-difficulty="B1"] {
   background: #fbbf24 !important;
+  color: #17233b !important;
 }
 .vocabmeld-tooltip .vocabmeld-tooltip-badge[data-difficulty="B2"] {
   background: #f97316 !important;
+  color: #17233b !important;
 }
 .vocabmeld-tooltip .vocabmeld-tooltip-badge[data-difficulty="C1"] {
-  background: #ef4444 !important;
+  background: #b91c1c !important;
 }
 .vocabmeld-tooltip .vocabmeld-tooltip-badge[data-difficulty="C2"] {
-  background: #a855f7 !important;
+  background: #7e22ce !important;
 }
 
 .vocabmeld-tooltip .vocabmeld-tooltip-phonetic {
@@ -263,10 +280,12 @@
   gap: 6px !important;
   color: #94a3b8 !important;
   font-size: 13px !important;
+  font-family: inherit !important;
   margin-bottom: 6px !important;
   font-style: italic !important;
   padding: 4px 8px !important;
   background: #334155 !important;
+  border: none !important;
   border-radius: 6px !important;
   cursor: pointer !important;
   transition: background-color 0.2s ease, color 0.2s ease !important;

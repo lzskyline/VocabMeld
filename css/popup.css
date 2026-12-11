@@ -265,6 +265,35 @@ body {
   margin-bottom: 16px;
 }
 
+.process-status {
+  min-height: 18px;
+  margin: -2px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.process-status.success {
+  color: var(--success);
+}
+
+.process-status.warning {
+  color: var(--warning);
+}
+
+.process-status.error {
+  color: var(--danger);
+}
+
+[data-theme="light"] .process-status.success {
+  color: #047857;
+}
+
+[data-theme="light"] .process-status.warning {
+  color: #92400e;
+}
+
 .btn {
   display: flex;
   align-items: center;
@@ -368,6 +397,31 @@ kbd {
   font-family: inherit;
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--primary-light) 70%, transparent);
+  outline-offset: 2px;
+}
+
+.mini-toggle input:focus-visible + .mini-toggle-slider {
+  outline: 3px solid color-mix(in srgb, var(--primary-light) 70%, transparent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* 按钮中的快捷键 */

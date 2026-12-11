@@ -165,6 +165,7 @@ test('specific-word processing includes short and repeated identical containers'
   ];
   const context = {
     config: { enabled: true }, SKIP_TAGS: [], SKIP_CLASSES: [],
+    shouldProcessSite: () => true, processingGeneration: 0,
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     document: {
       body: {},
@@ -201,7 +202,8 @@ test('learned metacharacter words are filtered and processing marks are cleared 
   const tooShort = container('short text');
   const batches = [];
   const context = {
-    config: { learnedWords: [{ original: 'cc++' }, { original: '中文词' }] },
+    config: { enabled: true, learnedWords: [{ original: 'cc++' }, { original: '中文词' }] },
+    shouldProcessSite: () => true, processingGeneration: 0,
     pendingContainers: new Set([eligible, shortParagraph, tooShort]), processedFingerprints: new Set(),
     MAX_SEGMENTS_PER_BATCH: 10, MAX_SEGMENTS_PER_REQUEST: 5, REQUEST_INTERVAL_MS: 0,
     debounce: fn => fn, getTextContent: element => element.text, isCodeText: () => false,
@@ -249,18 +251,86 @@ test('memorized words use the learning language and selected words avoid duplica
   assert.deepEqual(processed, ['apple', '苹果']);
 });
 
-test('memorized words can be removed regardless of letter case', async () => {
+test('language detection separates Latin-script languages and keeps short input as English', () => {
+  const language = section('  function detectLanguage(', '  function isCodeText(');
+  const context = {};
+  vm.runInNewContext(language + '\nthis.detect = detectLanguage;', context);
+  assert.equal(context.detect('The children play in the garden with their friends while the parents talk.'), 'en');
+  assert.equal(context.detect('Les enfants jouent dans le jardin avec leurs amis pendant que les parents discutent.'), 'fr');
+  assert.equal(context.detect('Die Kinder spielen nicht mit den Freunden, aber sie haben immer Zeit dafür.'), 'de');
+  assert.equal(context.detect('Los niños juegan en el parque con sus amigos, pero siempre vuelven a casa.'), 'es');
+  assert.equal(context.detect('这是中文词汇的一段文字'), 'zh');
+  assert.equal(context.detect('これはテストです'), 'ja');
+  assert.equal(context.detect('이것은 테스트입니다'), 'ko');
+  assert.equal(context.detect('apple'), 'en');
+  assert.equal(context.detect('Möglichkeiten'), 'en');
+});
+
+test('pure hangul and accented Latin text still reach the model', async () => {
+  const requests = [];
+  const context = {
+    config: {
+      apiEndpoint: 'https://api.example', nativeLanguage: 'zh-CN', targetLanguage: 'en',
+      intensity: 'medium', difficultyRange: null, cacheMaxSize: 100,
+      memorizeList: [], learnedWords: []
+    },
+    INTENSITY_CONFIG: { medium: { maxPerParagraph: 8 } },
+    ensureWordCacheLoaded: async () => {},
+    wordCache: new Map(),
+    updateStats() {}, setWordCacheEntry() {}, saveWordCache: async () => {},
+    isDifficultyCompatible: () => true,
+    console,
+    chrome: { runtime: { sendMessage(message, callback) {
+      requests.push(message);
+      callback({ success: true, data: { choices: [{ message: { content: '[]' } }] } });
+    } } }
+  };
+  const language = section('  function detectLanguage(', '  function isCodeText(');
+  const reconstruct = section('  // 重建文本，只保留指定的词汇', '  // ============ 发音能力 ============');
+  const translate = section('  async function translateText(', '  // ============ 特定单词处理 ============');
+  vm.runInNewContext(language + reconstruct + matcher + translate + '\nthis.translate = translateText;', context);
+
+  await context.translate('이것은 한국어 문장입니다. 여러 단어가 포함되어 있어서 모델이 직접 분석해야 합니다. 충분히 긴 문장이 필요합니다.');
+  assert.equal(requests.length, 1, 'pure hangul is no longer skipped for lack of candidates');
+  assert.match(requests[0].body.messages[1].content, /한국어/);
+  assert.match(requests[0].body.messages[1].content, /从 ko 翻译到 zh-CN/);
+
+  await context.translate('Les possibilités offertes par cette méthode réduisent les coûts élevés.');
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].body.messages[1].content, /从 fr 翻译到 zh-CN/);
+  assert.match(requests[1].body.messages[1].content, /possibilités/, 'accented words are not cut into fragments');
+});
+
+test('memorize list changes go through the serialized background mutation', async () => {
+  const calls = [];
   const context = {
     config: { memorizeList: [{ word: 'Apple' }], enabled: false },
-    chrome: { storage: { local: { set: (value, callback) => callback?.() } } },
-    showToast() {}
+    sendStorageMutation: async message => {
+      calls.push(message);
+      return { list: message.operation === 'add' ? [message.item] : [] };
+    },
+    showToast() {},
+    console
   };
-  const add = section('  async function addToMemorizeList(', '  // 翻译后添加到记忆列表');
+  const add = section('  const pendingMemorizeWords = new Set();', '  // 翻译后添加到记忆列表');
   const remove = section('  async function removeFromMemorizeList(', '  // ============ DOM 处理 ============');
   vm.runInNewContext(add + remove + '\nthis.add = addToMemorizeList; this.remove = removeFromMemorizeList;', context);
-  assert.equal(await context.add('apple'), false);
-  await context.remove('apple');
+
+  assert.equal(await context.add(' apple '), true);
+  assert.equal(calls[0].action, 'mutateWordList');
+  assert.equal(calls[0].list, 'memorizeList');
+  assert.equal(calls[0].operation, 'add');
+  assert.equal(calls[0].item.word, 'apple');
+  assert.equal(typeof calls[0].item.addedAt, 'number');
+  assert.equal(context.config.memorizeList.length, 1);
+
+  await context.remove('APPLE');
+  assert.equal(calls[1].operation, 'remove');
+  assert.equal(calls[1].word, 'APPLE');
   assert.equal(context.config.memorizeList.length, 0);
+
+  assert.equal(await context.add('   '), undefined);
+  assert.equal(calls.length, 2, 'a blank word never reaches storage');
 });
 
 test('site rules match exact domains and subdomains only', () => {
@@ -284,4 +354,100 @@ test('combined word pattern prefers longer phrases and respects word boundaries'
     found.push(match[0].slice((match[1] || '').length));
   }
   assert.deepEqual(found, ['Machine learning', '机器']);
+});
+
+test('specific-word processing respects the site rule and cancels stale responses', async () => {
+  let finish;
+  let translations = 0;
+  let replacements = 0;
+  let allowed = false;
+  const node = {
+    textContent: 'A garden in the countryside',
+    parentElement: { tagName: 'P', className: '', offsetParent: {}, style: {}, isContentEditable: false, closest: () => null }
+  };
+  const context = {
+    config: { enabled: true }, processingGeneration: 0,
+    shouldProcessSite: () => allowed, SKIP_TAGS: [], SKIP_CLASSES: [],
+    NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+    document: { body: {}, createTreeWalker(root, type, filter) {
+      let visited = false;
+      return { nextNode() { if (visited) return null; visited = true; return filter.acceptNode(node) === 1 ? node : null; } };
+    } },
+    isCodeText: () => false, getTextContent: () => node.textContent,
+    translateSpecificWords: () => { translations++; return new Promise(resolve => { finish = resolve; }); },
+    applyReplacements: () => { replacements++; return 1; }, prefetchDictionaryData() {}
+  };
+  const process = section('  async function processSpecificWords(', '  // ============ 页面处理 ============');
+  vm.runInNewContext(matcher + process + '\nthis.process = processSpecificWords;', context);
+  assert.equal(await context.process(['garden']), 0);
+  assert.equal(translations, 0);
+  allowed = true;
+  const pending = context.process(['garden']);
+  context.processingGeneration++;
+  finish([{ original: 'garden', translation: '花园' }]);
+  assert.equal(await pending, 0);
+  assert.equal(replacements, 0);
+});
+
+test('batch processing keeps different languages in separate requests', async () => {
+  const requests = [];
+  const context = {
+    config: { enabled: true }, processingGeneration: 0, shouldProcessSite: () => true,
+    processedFingerprints: new Set(), console: { error() {} },
+    REQUEST_INTERVAL_MS: 0, setTimeout,
+    detectLanguage: text => (text.includes('한국어') ? 'ko' : 'en'),
+    translateText: async text => { requests.push(text); return { immediate: [], async: null }; },
+    applyReplacements() {}, prefetchDictionaryData() {}
+  };
+  const batch = section('  async function processBatchSegments(', '  // 检查元素是否在视口内');
+  vm.runInNewContext(batch + '\nthis.process = processBatchSegments;', context);
+  const element = { setAttribute() {}, removeAttribute() {}, querySelectorAll: () => [] };
+  await context.process([
+    { element, text: 'an english paragraph', filteredText: 'an english paragraph', fingerprint: 'a' },
+    { element, text: '한국어 문장입니다', filteredText: '한국어 문장입니다', fingerprint: 'b' },
+    { element, text: 'another english paragraph', filteredText: 'another english paragraph', fingerprint: 'c' }
+  ], new Set());
+  assert.equal(requests.length, 2, 'same-language segments still share one request');
+  assert.match(requests[0], /an english paragraph/);
+  assert.match(requests[0], /another english paragraph/);
+  assert.match(requests[1], /한국어/);
+});
+
+test('batch processing retries failed results and discards results after restore', async () => {
+  let finish;
+  let applications = 0;
+  let request;
+  const fingerprints = new Set();
+  const attributes = new Set();
+  const element = {
+    setAttribute: name => attributes.add(name),
+    removeAttribute: name => attributes.delete(name),
+    querySelectorAll: () => []
+  };
+  const context = {
+    config: { enabled: true }, processingGeneration: 0, shouldProcessSite: () => true,
+    processedFingerprints: fingerprints, console: { error() {} },
+    detectLanguage: () => 'en', REQUEST_INTERVAL_MS: 0, setTimeout,
+    translateText: async () => ({ immediate: [], async: request }),
+    applyReplacements: () => { applications++; attributes.add('data-vocabmeld-processed'); },
+    prefetchDictionaryData() {}
+  };
+  const batch = section('  async function processBatchSegments(', '  // 检查元素是否在视口内');
+  vm.runInNewContext(batch + '\nthis.process = processBatchSegments;', context);
+  const segments = [{ element, text: 'a garden', filteredText: 'a garden', fingerprint: 'one' }];
+  request = Promise.reject(new Error('offline'));
+  await context.process(segments, new Set());
+  assert.equal(fingerprints.has('one'), false);
+  request = new Promise(resolve => { finish = resolve; });
+  const pending = context.process(segments, new Set());
+  await Promise.resolve();
+  context.processingGeneration++;
+  finish([{ original: 'garden', translation: '花园' }]);
+  await pending;
+  assert.equal(applications, 0);
+  assert.equal(fingerprints.has('one'), false);
+  request = Promise.resolve([{ original: 'garden', translation: '花园' }]);
+  await context.process(segments, new Set());
+  assert.equal(applications, 1);
+  assert.equal(fingerprints.has('one'), true);
 });
