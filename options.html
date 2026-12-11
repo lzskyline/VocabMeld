@@ -16,7 +16,7 @@
         <span class="version">v1.2.0</span>
       </div>
       <nav class="sidebar-nav">
-        <a href="#api" class="nav-item active" data-section="api">
+        <a href="#api" class="nav-item active" data-section="api" aria-current="page">
           <svg viewBox="0 0 24 24" width="20" height="20">
             <path fill="currentColor" d="M12,1L3,5V11C3,16.55 6.84,21.74 12,23C17.16,21.74 21,16.55 21,11V5L12,1M12,5A3,3 0 0,1 15,8A3,3 0 0,1 12,11A3,3 0 0,1 9,8A3,3 0 0,1 12,5M17.13,17C15.92,18.85 14.11,20.24 12,20.92C9.89,20.24 8.08,18.85 6.87,17C6.53,16.5 6.24,16 6,15.47C6,13.82 8.71,12.47 12,12.47C15.29,12.47 18,13.79 18,15.47C17.76,16 17.47,16.5 17.13,17Z"/>
           </svg>
@@ -66,7 +66,7 @@
       <!-- API 配置 -->
       <section id="api" class="settings-section active">
         <h2>API 配置</h2>
-        <p class="section-desc">管理 AI 服务节点，支持多节点轮询和自动故障转移</p>
+        <p class="section-desc">管理 AI 服务节点，故障时自动切换。</p>
 
         <div class="form-group">
           <div class="endpoints-header">
@@ -86,11 +86,11 @@
       </section>
 
       <!-- 节点编辑弹窗 -->
-      <div class="modal" id="endpointModal">
+      <div class="modal" id="endpointModal" role="dialog" aria-modal="true" aria-labelledby="endpointModalTitle" aria-hidden="true" tabindex="-1">
         <div class="modal-content">
           <div class="modal-header">
             <h3 id="endpointModalTitle">编辑节点</h3>
-            <button type="button" class="modal-close" id="cancelEndpointBtn">
+            <button type="button" class="modal-close" id="cancelEndpointBtn" aria-label="关闭节点编辑弹窗">
               <svg viewBox="0 0 24 24" width="20" height="20">
                 <path fill="currentColor" d="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"/>
               </svg>
@@ -112,13 +112,14 @@
             <div class="form-group">
               <label for="endpointUrl">API 地址</label>
               <input type="url" id="endpointUrl" placeholder="https://api.example.com/v1/chat/completions">
+              <p class="help-text" id="endpointUrlHint" hidden></p>
             </div>
 
             <div class="form-group">
               <label for="endpointApiKey">API 密钥</label>
               <div class="input-with-toggle">
                 <input type="password" id="endpointApiKey" placeholder="sk-xxxxx">
-                <button type="button" class="toggle-visibility" id="toggleEndpointApiKey">
+                <button type="button" class="toggle-visibility" id="toggleEndpointApiKey" aria-label="显示 API 密钥" aria-controls="endpointApiKey">
                   <svg viewBox="0 0 24 24" width="20" height="20">
                     <path fill="currentColor" d="M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9M12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17M12,4.5C7,4.5 2.73,7.61 1,12C2.73,16.39 7,19.5 12,19.5C17,19.5 21.27,16.39 23,12C21.27,7.61 17,4.5 12,4.5Z"/>
                   </svg>
@@ -543,6 +544,16 @@
                     <span class="color-theme-name">日落橙</span>
                   </span>
                 </label>
+                <!-- 旧版本保存过自定义配色时才显示 -->
+                <label class="color-theme-option" id="customThemeOption" style="display: none;">
+                  <input type="radio" name="colorTheme" value="custom">
+                  <span class="color-theme-card">
+                    <span class="color-theme-preview" id="customThemePreview">
+                      <span class="color-theme-word">单词</span><span class="color-theme-original">(word)</span>
+                    </span>
+                    <span class="color-theme-name" id="customThemeName">自定义</span>
+                  </span>
+                </label>
               </div>
             </div>
 
@@ -626,13 +637,13 @@
 
         <div class="form-group site-list-group" id="excludedSitesGroup">
           <label for="excludedSitesInput">排除站点</label>
-          <p class="help-text">这些站点将不会进行任何处理，每行一个（支持部分匹配，如 "github" 匹配所有包含 github 的域名）</p>
+          <p class="help-text">这些站点将不会进行任何处理，每行一个（按域名或子域名匹配，如 "github.com" 会匹配其子域名）</p>
           <textarea id="excludedSitesInput" placeholder="example.com&#10;github.com"></textarea>
         </div>
 
         <div class="form-group site-list-group" id="allowedSitesGroup" style="display: none;">
           <label for="allowedSitesInput">指定站点</label>
-          <p class="help-text">只有这些站点会进行处理，每行一个（支持部分匹配，如 "news" 匹配所有包含 news 的域名）</p>
+          <p class="help-text">只有这些站点会进行处理，每行一个（按域名或子域名匹配，如 "news.example.com" 会匹配其子域名）</p>
           <textarea id="allowedSitesInput" placeholder="news.example.com&#10;blog.example.com"></textarea>
         </div>
       </section>

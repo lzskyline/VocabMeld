@@ -3,7 +3,7 @@
  */
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // API 预设配置（与 config.js 保持同步）
+  // API 预设配置
   const API_PRESETS = {
     deepseek: { name: 'DeepSeek', endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-chat', qpm: 360 },
     openai: { name: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini', qpm: 360 },
@@ -44,8 +44,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   let editingEndpointId = null;
   let draggedItem = null;
   let endpointModalPointerDownOnOverlay = false;
+  let endpointModalPreviousFocus = null;
 
   const CEFR_LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+
+  // 备份文件大小上限（本地导入与 WebDAV 恢复共用）
+  const MAX_BACKUP_BYTES = 10 * 1024 * 1024;
 
   function normalizeDifficultyRange(range, fallbackMin = 'B1') {
     const ensureLevel = (level, defaultLevel) => CEFR_LEVELS.includes(level) ? level : defaultLevel;
@@ -67,6 +71,34 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
   }
 
+  // 把基础地址补成完整的 OpenAI 兼容接口地址。
+  // 旧版存储里的完整地址保持原样；基础地址（空路径或以版本段结尾）补上 /chat/completions；
+  // Gemini 与其他自定义路径不动，避免把代理服务的特殊路径改坏。
+  function resolveApiEndpoint(endpoint) {
+    const raw = String(endpoint || '').trim();
+    if (!raw || /generativelanguage\.googleapis\.com/i.test(raw)) return raw;
+
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      return raw;
+    }
+
+    const path = url.pathname.replace(/\/+$/, '');
+    if (/\/chat\/completions$/i.test(path)) {
+      url.pathname = path;
+      return url.href;
+    }
+
+    if (!path || /\/v\d[\w.]*$/i.test(path)) {
+      url.pathname = `${path}/chat/completions`;
+      return url.href;
+    }
+
+    return raw;
+  }
+
   // 防抖保存函数
   let saveTimeout;
   function debouncedSave(delay = 500) {
@@ -79,6 +111,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 导航
     navItems: document.querySelectorAll('.nav-item'),
     sections: document.querySelectorAll('.settings-section'),
+    optionsContainer: document.querySelector('.options-container'),
 
     // API 节点列表
     endpointsList: document.getElementById('endpointsList'),
@@ -91,6 +124,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     endpointPreset: document.getElementById('endpointPreset'),
     endpointName: document.getElementById('endpointName'),
     endpointUrl: document.getElementById('endpointUrl'),
+    endpointUrlHint: document.getElementById('endpointUrlHint'),
     endpointApiKey: document.getElementById('endpointApiKey'),
     toggleEndpointApiKey: document.getElementById('toggleEndpointApiKey'),
     endpointModel: document.getElementById('endpointModel'),
@@ -124,6 +158,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     // 主题样式
     colorThemeRadios: document.querySelectorAll('input[name="colorTheme"]'),
+    customThemeOption: document.getElementById('customThemeOption'),
+    customThemePreview: document.getElementById('customThemePreview'),
+    customThemeName: document.getElementById('customThemeName'),
     previewWord: document.getElementById('previewWord'),
     previewTooltip: document.getElementById('previewTooltip'),
     importThemeBtn: document.getElementById('importThemeBtn'),
@@ -252,6 +289,45 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   let customTheme = null;
 
+  // 取当前配色：旧版本遗留的 custom 配色仍然有效，其余回落到内置主题
+  function getColorTheme(themeId) {
+    if (themeId === 'custom' && customTheme) return customTheme;
+    return BUILT_IN_THEMES[themeId] || BUILT_IN_THEMES.default;
+  }
+
+  // 由主色推导渐变终点色；主色不是 #rrggbb（导入的 CSS 可能是 rgb() 或颜色名）时保持原值
+  function getGradientEndColor(primary) {
+    const match = /^#([0-9a-f]{6})$/i.exec(String(primary ?? '').trim());
+    if (!match) return String(primary ?? '');
+    const hex = match[1];
+    const shift = (start, delta) => Math.min(255, Math.max(0, parseInt(hex.slice(start, start + 2), 16) + delta));
+    const toHex = value => value.toString(16).padStart(2, '0');
+    return `#${toHex(shift(0, -20))}${toHex(shift(2, -30))}${toHex(shift(4, 20))}`;
+  }
+
+  // 旧版本保存过的自定义配色：只有存储里确实存在时才显示对应卡片
+  function syncCustomThemeOption() {
+    if (!elements.customThemeOption) return;
+    if (!customTheme) {
+      elements.customThemeOption.style.display = 'none';
+      return;
+    }
+
+    elements.customThemeOption.style.display = '';
+    if (elements.customThemeName) {
+      elements.customThemeName.textContent = customTheme.name || '自定义';
+    }
+    const preview = elements.customThemePreview;
+    if (preview) {
+      preview.style.setProperty('--preview-underline', customTheme.underline || customTheme.primary || '');
+      preview.style.setProperty('--preview-bg', customTheme.hoverBg || 'rgba(148,163,184,0.15)');
+      preview.style.setProperty('--underline-width', customTheme.underlineWidth || '2px');
+      preview.style.setProperty('--underline-style', customTheme.underlineStyle || 'solid');
+      preview.style.setProperty('--word-color', customTheme.wordColor || '');
+      preview.style.setProperty('--original-color', customTheme.originalColor || '');
+    }
+  }
+
   // 颜色选择器变化更新显示
   function updateColorValues() {
     if (elements.primaryColor) {
@@ -285,7 +361,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 更新编辑器状态的函数
   function updateThemeEditorState(themeId) {
     const isDefault = themeId === 'default';
-    const theme = BUILT_IN_THEMES[themeId] || BUILT_IN_THEMES.default;
+    const theme = getColorTheme(themeId);
     
     // 更新标题
     elements.themeEditorTitle.textContent = theme.name || '主题编辑器';
@@ -344,39 +420,37 @@ document.addEventListener('DOMContentLoaded', async () => {
   function updatePreviewColors(theme) {
     const root = document.documentElement;
     const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+    const primary = typeof theme?.primary === 'string' && theme.primary ? theme.primary : BUILT_IN_THEMES.default.primary;
+    const tooltipWord = typeof theme?.tooltipWord === 'string' && theme.tooltipWord ? theme.tooltipWord : primary;
     
     // 更新预览相关的 CSS 变量
-    root.style.setProperty('--preview-primary', theme.primary);
-    root.style.setProperty('--preview-underline', theme.underline);
-    root.style.setProperty('--preview-bg', theme.hoverBg);
-    root.style.setProperty('--preview-underline-width', theme.underlineWidth || '2px');
-    root.style.setProperty('--preview-underline-style', theme.underlineStyle || 'solid');
+    root.style.setProperty('--preview-primary', primary);
+    root.style.setProperty('--preview-underline', theme?.underline || primary);
+    root.style.setProperty('--preview-bg', theme?.hoverBg || 'rgba(148,163,184,0.15)');
+    root.style.setProperty('--preview-underline-width', theme?.underlineWidth || '2px');
+    root.style.setProperty('--preview-underline-style', theme?.underlineStyle || 'solid');
     
     // 计算渐变的第二个颜色（稍微偏紫/深一点）
-    const gradientEnd = theme.primary.replace('#', '');
-    const r = Math.max(0, parseInt(gradientEnd.substr(0, 2), 16) - 20);
-    const g = Math.max(0, parseInt(gradientEnd.substr(2, 2), 16) - 30);
-    const b = Math.min(255, parseInt(gradientEnd.substr(4, 2), 16) + 20);
-    const secondColor = `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+    const secondColor = getGradientEndColor(primary);
     
     // 亮色主题下使用 primary 颜色，暗色主题下使用 tooltipWord（浅色版本）
     if (currentTheme === 'light') {
-      root.style.setProperty('--preview-tooltip-word', theme.primary);
+      root.style.setProperty('--preview-tooltip-word', primary);
     } else {
-      root.style.setProperty('--preview-tooltip-word', theme.tooltipWord);
+      root.style.setProperty('--preview-tooltip-word', tooltipWord);
     }
     
     // 更新预览卡片背景色（如果有自定义设置）
-    if (theme.cardBg) {
+    if (theme?.cardBg) {
       root.style.setProperty('--preview-card-bg', theme.cardBg);
     }
-    if (theme.cardBgLight) {
+    if (theme?.cardBgLight) {
       root.style.setProperty('--preview-card-bg-light', theme.cardBgLight);
     }
     
     // 更新页面主色调（按钮、边框等）
-    root.style.setProperty('--primary', theme.primary);
-    root.style.setProperty('--primary-light', theme.tooltipWord);
+    root.style.setProperty('--primary', primary);
+    root.style.setProperty('--primary-light', tooltipWord);
     root.style.setProperty('--primary-dark', secondColor);
   }
 
@@ -443,6 +517,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ============ Tooltip 相关 ============
   let wordTooltip = null;
   let tooltipHideTimeout = null;
+  let currentTooltipWord = null;
   let dictCache = new Map();
   let currentSettings = {};
 
@@ -488,14 +563,25 @@ document.addEventListener('DOMContentLoaded', async () => {
       </div>
     `;
 
-    const rect = element.getBoundingClientRect();
-    wordTooltip.style.left = rect.right + 8 + 'px';
-    wordTooltip.style.top = rect.top + 'px';
+    // 先显示再测量，靠近右边缘时翻到左侧而不是被视口裁掉
     wordTooltip.style.display = 'block';
+    const rect = element.getBoundingClientRect();
+    const tooltipRect = wordTooltip.getBoundingClientRect();
+    const gap = 8;
+    let left = rect.right + gap;
+    if (left + tooltipRect.width > window.innerWidth - gap) {
+      left = rect.left - tooltipRect.width - gap;
+    }
+    left = Math.max(gap, Math.min(left, window.innerWidth - tooltipRect.width - gap));
+    const top = Math.max(gap, Math.min(rect.top, window.innerHeight - tooltipRect.height - gap));
+    wordTooltip.style.left = left + 'px';
+    wordTooltip.style.top = top + 'px';
 
     // 异步加载词典数据
+    currentTooltipWord = original;
     fetchDictionaryData(original, dictionaryType).then(dictData => {
-      if (wordTooltip.style.display !== 'none') {
+      // 悬停已切到别的词时丢弃过期结果，避免词典内容与标题对不上
+      if (currentTooltipWord === original && wordTooltip.style.display !== 'none') {
         updateTooltipDictionary(dictData);
       }
     });
@@ -792,7 +878,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       else if (result.apiConfigs && Object.keys(result.apiConfigs).length > 0) {
         apiEndpoints = migrateOldConfigs(result.apiConfigs, result.currentApiConfig);
         needsSave = true;
-        console.log('[VocabMeld] 迁移旧版多配置:', apiEndpoints);
+        console.log('[VocabMeld] 迁移旧版多配置');
       }
       // 迁移旧版单配置
       else if (result.apiEndpoint) {
@@ -806,7 +892,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           enabled: true
         }];
         needsSave = true;
-        console.log('[VocabMeld] 迁移旧版单配置:', apiEndpoints);
+        console.log('[VocabMeld] 迁移旧版单配置');
       }
       // 全新安装，使用默认配置
       else {
@@ -816,7 +902,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       // 保存迁移后的配置，避免重复迁移
       if (needsSave) {
-        saveEndpoints();
+        saveEndpoints().catch(() => showGlobalToast('节点迁移保存失败，请重试', 'error'));
       }
 
       renderEndpointsList();
@@ -862,6 +948,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const usage = result.endpointUsage || {};
       const now = Date.now();
       const windowStart = now - 60000; // 1分钟窗口
+      const focusedButton = elements.endpointsList.querySelector('button:focus');
 
       elements.endpointsList.innerHTML = apiEndpoints.map((ep, index) => {
         const epUsage = usage[ep.id] || { requests: [] };
@@ -891,12 +978,12 @@ document.addEventListener('DOMContentLoaded', async () => {
               </div>
             </div>
             <div class="endpoint-actions">
-              <button class="btn-icon endpoint-toggle ${ep.enabled ? 'enabled' : 'disabled'}" data-id="${escapeHtml(ep.id)}" title="${ep.enabled ? '点击停用' : '点击启用'}">
+              <button class="btn-icon endpoint-toggle ${ep.enabled ? 'enabled' : 'disabled'}" data-id="${escapeHtml(ep.id)}" title="${ep.enabled ? '点击停用' : '点击启用'}" aria-label="${ep.enabled ? '停用' : '启用'}节点 ${escapeHtml(ep.name)}">
                 <svg viewBox="0 0 24 24" width="18" height="18">
                   <path fill="currentColor" d="${ep.enabled ? 'M21,7L9,19L3.5,13.5L4.91,12.09L9,16.17L19.59,5.59L21,7Z' : 'M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z'}"/>
                 </svg>
               </button>
-              <button class="btn-icon endpoint-edit" data-id="${escapeHtml(ep.id)}" title="编辑">
+              <button class="btn-icon endpoint-edit" data-id="${escapeHtml(ep.id)}" title="编辑" aria-label="编辑节点 ${escapeHtml(ep.name)}">
                 <svg viewBox="0 0 24 24" width="18" height="18">
                   <path fill="currentColor" d="M20.71,7.04C21.1,6.65 21.1,6 20.71,5.63L18.37,3.29C18,2.9 17.35,2.9 16.96,3.29L15.12,5.12L18.87,8.87M3,17.25V21H6.75L17.81,9.93L14.06,6.18L3,17.25Z"/>
                 </svg>
@@ -908,6 +995,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       // 绑定事件
       bindEndpointCardEvents();
+
+      if (focusedButton) {
+        const selector = focusedButton.classList.contains('endpoint-edit') ? '.endpoint-edit' : '.endpoint-toggle';
+        const replacement = Array.from(elements.endpointsList.querySelectorAll(selector))
+          .find(button => button.dataset.id === focusedButton.dataset.id);
+        (replacement || elements.addEndpointBtn).focus();
+      }
     });
   }
 
@@ -935,7 +1029,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const id = btn.dataset.id;
-        openEndpointModal(id);
+        openEndpointModal(id, btn);
       });
     });
   }
@@ -965,15 +1059,22 @@ document.addEventListener('DOMContentLoaded', async () => {
     e.preventDefault();
   }
 
-  function handleDragEnd(e) {
+  async function handleDragEnd(e) {
     this.classList.remove('dragging');
 
     // 更新顺序
     const newOrder = Array.from(elements.endpointsList.querySelectorAll('.endpoint-card'))
       .map(card => card.dataset.id);
 
+    const previous = [...apiEndpoints];
     apiEndpoints.sort((a, b) => newOrder.indexOf(a.id) - newOrder.indexOf(b.id));
-    saveEndpoints();
+    try {
+      await saveEndpoints();
+    } catch (error) {
+      apiEndpoints = previous;
+      renderEndpointsList();
+      showGlobalToast('节点排序保存失败，请重试', 'error');
+    }
     draggedItem = null;
   }
 
@@ -993,7 +1094,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // 切换节点启用状态
-  function toggleEndpoint(id) {
+  async function toggleEndpoint(id) {
     const endpoint = apiEndpoints.find(ep => ep.id === id);
     if (!endpoint) return;
 
@@ -1007,7 +1108,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     endpoint.enabled = !endpoint.enabled;
-    saveEndpoints();
+    try {
+      await saveEndpoints();
+    } catch (error) {
+      endpoint.enabled = !endpoint.enabled;
+      showGlobalToast('节点状态保存失败，请重试', 'error');
+    }
     renderEndpointsList();
   }
 
@@ -1023,15 +1129,46 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
+  function getEndpointModalFocusableElements() {
+    return Array.from(elements.endpointModal.querySelectorAll(
+      'button, input, select, textarea, a[href], [tabindex]'
+    )).filter(element => element.tabIndex >= 0 && !element.matches(':disabled') && element.getClientRects().length > 0);
+  }
+
+  // 地址输入提示：只在会自动补全或写法有问题时出现
+  function updateEndpointUrlHint() {
+    const hint = elements.endpointUrlHint;
+    if (!hint) return;
+
+    const raw = elements.endpointUrl.value.trim();
+    let message = '';
+    let isError = false;
+
+    if (raw && !/^https?:\/\//i.test(raw)) {
+      message = '地址需以 https:// 或 http:// 开头';
+      isError = true;
+    } else if (raw && /generativelanguage\.googleapis\.com/i.test(raw) && !/\/models\//i.test(raw)) {
+      message = 'Gemini 基础地址：请求时会补上 models/<模型名称>:generateContent';
+    } else if (raw) {
+      const resolved = resolveApiEndpoint(raw);
+      if (resolved !== raw) message = `将自动补全为 ${resolved}`;
+    }
+
+    hint.textContent = message;
+    hint.hidden = !message;
+    hint.classList.toggle('error', isError);
+  }
+
   // 打开节点编辑弹窗
-  function openEndpointModal(id = null) {
+  function openEndpointModal(id, trigger) {
+    const endpoint = id ? apiEndpoints.find(ep => ep.id === id) : null;
+    if (id && !endpoint) return;
+
+    endpointModalPreviousFocus = trigger;
     editingEndpointId = id;
     initPresetSelect();
 
-    if (id) {
-      const endpoint = apiEndpoints.find(ep => ep.id === id);
-      if (!endpoint) return;
-
+    if (endpoint) {
       elements.endpointModalTitle.textContent = '编辑节点';
       elements.endpointName.value = endpoint.name;
       elements.endpointUrl.value = endpoint.endpoint;
@@ -1042,7 +1179,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       // 匹配预设
       const matchedPreset = Object.entries(API_PRESETS).find(
-        ([, preset]) => preset.endpoint === endpoint.endpoint
+        ([, preset]) => preset.endpoint === resolveApiEndpoint(endpoint.endpoint)
       );
       elements.endpointPreset.value = matchedPreset ? matchedPreset[0] : '';
     } else {
@@ -1056,10 +1193,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       elements.deleteEndpointBtn.style.display = 'none';
     }
 
+    elements.endpointApiKey.type = 'password';
+    elements.toggleEndpointApiKey.setAttribute('aria-label', '显示 API 密钥');
     elements.testEndpointResult.textContent = '';
     elements.testEndpointResult.className = 'test-result';
     endpointModalPointerDownOnOverlay = false;
     elements.endpointModal.classList.add('show');
+    elements.endpointModal.setAttribute('aria-hidden', 'false');
+    updateEndpointUrlHint();
+    elements.endpointName.focus();
   }
 
   // 关闭节点编辑弹窗
@@ -1067,12 +1209,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     elements.endpointModal.classList.remove('show');
     editingEndpointId = null;
     endpointModalPointerDownOnOverlay = false;
+    const previousFocus = endpointModalPreviousFocus;
+    endpointModalPreviousFocus = null;
+    (previousFocus?.isConnected ? previousFocus : elements.addEndpointBtn).focus();
+    elements.endpointModal.setAttribute('aria-hidden', 'true');
   }
 
   // 保存节点
-  function saveEndpoint() {
+  async function saveEndpoint() {
     const name = elements.endpointName.value.trim();
-    const endpoint = elements.endpointUrl.value.trim();
+    // 保存规范化后的地址：基础地址补成完整接口地址，旧的完整地址原样保留
+    const endpoint = resolveApiEndpoint(elements.endpointUrl.value.trim());
     const apiKey = elements.endpointApiKey.value.trim();
     const model = elements.endpointModel.value.trim();
     const qpm = parseInt(elements.endpointQpm.value) || 0;
@@ -1093,6 +1240,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
+    const previous = apiEndpoints.map(ep => ({ ...ep }));
     if (editingEndpointId) {
       // 编辑现有节点 - 保留原有的 enabled 状态
       const idx = apiEndpoints.findIndex(ep => ep.id === editingEndpointId);
@@ -1113,13 +1261,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
     }
 
-    saveEndpoints();
-    renderEndpointsList();
+    try {
+      await saveEndpoints();
+    } catch (error) {
+      apiEndpoints = previous;
+      showEndpointToast('节点保存失败，请重试', true);
+      return;
+    }
     closeEndpointModal();
+    renderEndpointsList();
   }
 
   // 删除节点
-  function deleteEndpoint() {
+  async function deleteEndpoint() {
     if (!editingEndpointId) return;
 
     if (apiEndpoints.length <= 1) {
@@ -1129,6 +1283,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (!confirm('确定要删除此节点吗？')) return;
 
+    const previous = apiEndpoints.map(ep => ({ ...ep }));
     apiEndpoints = apiEndpoints.filter(ep => ep.id !== editingEndpointId);
 
     // 确保至少有一个激活的节点
@@ -1136,24 +1291,27 @@ document.addEventListener('DOMContentLoaded', async () => {
       apiEndpoints[0].enabled = true;
     }
 
-    saveEndpoints();
-    renderEndpointsList();
+    try {
+      await saveEndpoints();
+    } catch (error) {
+      apiEndpoints = previous;
+      showEndpointToast('节点删除失败，请重试', true);
+      return;
+    }
     closeEndpointModal();
+    renderEndpointsList();
   }
 
   // 保存节点配置到存储
   function saveEndpoints() {
-    chrome.storage.sync.set({ apiEndpoints }, () => {
-      // 同时更新旧版字段以保持向后兼容
-      const activeEndpoint = apiEndpoints.find(ep => ep.enabled);
-      if (activeEndpoint) {
-        chrome.storage.sync.set({
-          apiEndpoint: activeEndpoint.endpoint,
-          apiKey: activeEndpoint.apiKey,
-          modelName: activeEndpoint.model
-        });
-      }
-    });
+    const activeEndpoint = apiEndpoints.find(ep => ep.enabled);
+    const values = { apiEndpoints };
+    if (activeEndpoint) {
+      values.apiEndpoint = activeEndpoint.endpoint;
+      values.apiKey = activeEndpoint.apiKey;
+      values.modelName = activeEndpoint.model;
+    }
+    return chrome.storage.sync.set(values);
   }
 
   // 测试节点连接
@@ -1276,8 +1434,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
       
       // 主题样式
-      const colorTheme = result.colorTheme || 'default';
-      customTheme = result.customTheme || null;
+      const storedColorTheme = result.colorTheme || 'default';
+      customTheme = result.customTheme && typeof result.customTheme === 'object' && !Array.isArray(result.customTheme)
+        ? result.customTheme
+        : null;
+      syncCustomThemeOption();
+      // 标了 custom 却没有对应配色时按默认紫处理，避免出现没有任何选中项的界面
+      const colorTheme = storedColorTheme === 'custom' && !customTheme ? 'default' : storedColorTheme;
       
       // 加载保存的可修改内置主题配置
       if (result.customizedThemes) {
@@ -1309,8 +1472,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
       
       // 更新预览
-      const activeTheme = BUILT_IN_THEMES[colorTheme] || BUILT_IN_THEMES.default;
-      updatePreviewColors(activeTheme);
+      updatePreviewColors(getColorTheme(colorTheme));
       
       // 更新编辑器状态
       setTimeout(() => {
@@ -1335,8 +1497,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       
       // 加载词汇列表和统计（从 local 获取词汇列表）
       chrome.storage.local.get(['learnedWords', 'memorizeList'], (localResult) => {
-        loadWordLists(result, localResult.learnedWords || [], localResult.memorizeList || []);
-        loadStats(result, localResult.learnedWords || [], localResult.memorizeList || []);
+        const learnedWords = normalizeLearnedWords(localResult.learnedWords);
+        const memorizeList = normalizeMemorizeWords(localResult.memorizeList);
+        loadWordLists(result, learnedWords, memorizeList);
+        loadStats(result, learnedWords, memorizeList);
       });
     });
   }
@@ -1345,6 +1509,42 @@ document.addEventListener('DOMContentLoaded', async () => {
   let allLearnedWords = [];
   let allMemorizeWords = [];
   let allCachedWords = [];
+
+  // 规范化存储里的词条：损坏或空白的条目既无法显示也无法删除，直接剔除
+  function normalizeLearnedWords(words) {
+    return (Array.isArray(words) ? words : [])
+      .filter(item => item && typeof item === 'object' && typeof item.original === 'string' && item.original.trim() !== '')
+      .map(item => ({
+        original: item.original,
+        word: typeof item.word === 'string' ? item.word : '',
+        addedAt: item.addedAt,
+        difficulty: item.difficulty || 'B1'
+      }));
+  }
+
+  function normalizeMemorizeWords(words) {
+    return (Array.isArray(words) ? words : [])
+      .filter(item => item && typeof item === 'object' && typeof item.word === 'string' && item.word.trim() !== '')
+      .map(item => ({
+        word: item.word,
+        addedAt: item.addedAt,
+        difficulty: item.difficulty || 'B1'
+      }));
+  }
+
+  // 搜索同时匹配原文与译文，缺字段的条目不应让整张列表渲染失败
+  function matchesWordSearch(word, searchTerm) {
+    if (!searchTerm) return true;
+    const original = typeof word?.original === 'string' ? word.original : '';
+    const translation = typeof word?.word === 'string' ? word.word : '';
+    return original.toLowerCase().includes(searchTerm) || translation.toLowerCase().includes(searchTerm);
+  }
+
+  // 缓存键格式为 词:源语言:目标语言，词本身可能含冒号，所以从右侧剥离两段
+  function getCacheWordFromKey(key) {
+    const parts = String(key).split(':');
+    return parts.length > 2 ? parts.slice(0, -2).join(':') : String(key);
+  }
 
   // 加载词汇列表
   function loadWordLists(result, learnedWords, memorizeList) {
@@ -1372,15 +1572,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     // 加载缓存
     chrome.storage.local.get('vocabmeld_word_cache', (data) => {
-      const cache = data.vocabmeld_word_cache || [];
-      const cacheWords = cache.map(item => {
-        const [word] = item.key.split(':');
+      const cache = Array.isArray(data.vocabmeld_word_cache) ? data.vocabmeld_word_cache : [];
+      const cacheWords = cache.filter(item => item && typeof item.key === 'string' && item.key).map(item => {
+        const word = getCacheWordFromKey(item.key);
         return { 
           original: word, 
           word: item.translation, 
           addedAt: item.timestamp,
           difficulty: item.difficulty || 'B1',
-          phonetic: item.phonetic || '',
+          phonetic: typeof item.phonetic === 'string' ? item.phonetic : '',
           cacheKey: item.key // 保存完整的缓存key用于删除
         };
       });
@@ -1449,15 +1649,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   
   // 删除单个缓存项
-  function removeCacheItem(key) {
+  async function removeCacheItem(key) {
     if (!key) return;
-    chrome.storage.local.get('vocabmeld_word_cache', (data) => {
-      const cache = data.vocabmeld_word_cache || [];
-      const newCache = cache.filter(item => item.key !== key);
-      chrome.storage.local.set({ vocabmeld_word_cache: newCache }, () => {
-        loadSettings();
-      });
-    });
+    try {
+      const result = await chrome.runtime.sendMessage({ action: 'removeWordCache', key });
+      if (!result?.success) throw new Error(result?.error || '删除失败');
+      loadSettings();
+    } catch (error) {
+      showGlobalToast('删除缓存失败，请重试', 'error');
+    }
   }
 
   function getPreferredSpeechVoice(preferredVoice, lang) {
@@ -1555,10 +1755,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     // 应用搜索
     if (searchTerm) {
-      filtered = filtered.filter(w => 
-        w.original.toLowerCase().includes(searchTerm) || 
-        (w.word && w.word.toLowerCase().includes(searchTerm))
-      );
+      filtered = filtered.filter(w => matchesWordSearch(w, searchTerm));
     }
     
     // 应用难度筛选
@@ -1579,10 +1776,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     // 应用搜索
     if (searchTerm) {
-      filtered = filtered.filter(w => 
-        w.original.toLowerCase().includes(searchTerm) || 
-        (w.word && w.word.toLowerCase().includes(searchTerm))
-      );
+      filtered = filtered.filter(w => matchesWordSearch(w, searchTerm));
     }
     
     // 应用难度筛选
@@ -1603,10 +1797,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     // 应用搜索
     if (searchTerm) {
-      filtered = filtered.filter(w => 
-        w.original.toLowerCase().includes(searchTerm) || 
-        (w.word && w.word.toLowerCase().includes(searchTerm))
-      );
+      filtered = filtered.filter(w => matchesWordSearch(w, searchTerm));
     }
     
     // 应用难度筛选
@@ -1627,16 +1818,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // 删除词汇
   async function removeWord(word, type) {
-    if (type === 'learned') {
-      chrome.storage.local.get('learnedWords', (result) => {
-        const list = (result.learnedWords || []).filter(w => w.original !== word);
-        chrome.storage.local.set({ learnedWords: list }, loadSettings);
-      });
-    } else if (type === 'memorize') {
-      chrome.storage.local.get('memorizeList', (result) => {
-        const list = (result.memorizeList || []).filter(w => w.word !== word);
-        chrome.storage.local.set({ memorizeList: list }, loadSettings);
-      });
+    const list = type === 'learned' ? 'learnedWords' : 'memorizeList';
+    try {
+      const result = await chrome.runtime.sendMessage({ action: 'mutateWordList', list, operation: 'remove', word });
+      if (!result?.success) throw new Error(result?.error || '删除失败');
+      loadSettings();
+    } catch (error) {
+      showGlobalToast('删除词汇失败，请重试', 'error');
     }
   }
 
@@ -1654,11 +1842,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     elements.statHitRate.textContent = hitRate + '%';
     
     chrome.storage.local.get('vocabmeld_word_cache', (data) => {
-      const cacheSize = (data.vocabmeld_word_cache || []).length;
+      const cache = data.vocabmeld_word_cache;
+      const cacheSize = Array.isArray(cache) ? cache.length : 0;
       const checkedRadio = document.querySelector('input[name="cacheMaxSize"]:checked');
       const maxSize = checkedRadio ? parseInt(checkedRadio.value) : 2000;
       elements.statCacheSize.textContent = `${cacheSize}/${maxSize}`;
-      elements.cacheProgress.style.width = (cacheSize / maxSize * 100) + '%';
+      elements.cacheProgress.style.width = (maxSize > 0 ? Math.min(100, cacheSize / maxSize * 100) : 0) + '%';
     });
   }
 
@@ -1686,8 +1875,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       ttsVoice: elements.ttsVoice.value,
       ttsRate: parseFloat(elements.ttsRate.value),
       siteMode: document.querySelector('input[name="siteMode"]:checked').value,
-      excludedSites: elements.excludedSitesInput.value.split('\n').filter(s => s.trim()),
-      allowedSites: elements.allowedSitesInput.value.split('\n').filter(s => s.trim()),
       colorTheme: document.querySelector('input[name="colorTheme"]:checked')?.value || 'default',
       customTheme: customTheme,
       // 保存可修改的内置主题配置
@@ -1703,8 +1890,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       console.log('[VocabMeld] Settings saved automatically');
     } catch (error) {
       console.error('[VocabMeld] Failed to save settings:', error);
+      showGlobalToast('设置保存失败，请检查存储空间后重试', 'error');
     }
   }
+
+  const dirtySiteInputs = new Set();
 
   // 添加自动保存事件监听器
   function addAutoSaveListeners() {
@@ -1715,8 +1905,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     ].filter(Boolean);
 
     textInputs.forEach(input => {
-      input.addEventListener('blur', () => debouncedSave());
-      input.addEventListener('change', () => debouncedSave());
+      input.addEventListener('input', () => { dirtySiteInputs.add(input); });
+      input.addEventListener('blur', async () => {
+        if (!dirtySiteInputs.has(input)) return;
+        const key = input === elements.excludedSitesInput ? 'excludedSites' : 'allowedSites';
+        const value = input.value.split('\n').filter(s => s.trim());
+        try {
+          await chrome.storage.sync.set({ [key]: value });
+          if (input.value.split('\n').filter(s => s.trim()).join('\n') === value.join('\n')) {
+            dirtySiteInputs.delete(input);
+          }
+        } catch (error) {
+          showGlobalToast('站点规则保存失败，请重试', 'error');
+        }
+      });
     });
 
     // 下拉框 - 改变时保存
@@ -1769,8 +1971,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         applyTheme(radio.value);
         // 切换亮/暗主题时也需要更新预览颜色
         const colorTheme = document.querySelector('input[name="colorTheme"]:checked')?.value || 'default';
-        const activeTheme = colorTheme === 'custom' && customTheme ? customTheme : BUILT_IN_THEMES[colorTheme] || BUILT_IN_THEMES.default;
-        updatePreviewColors(activeTheme);
+        updatePreviewColors(getColorTheme(colorTheme));
         debouncedSave(200);
       });
     });
@@ -1910,32 +2111,33 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // 切换到指定页面
   function switchToSection(sectionId) {
-    elements.navItems.forEach(n => n.classList.remove('active'));
-    elements.sections.forEach(s => s.classList.remove('active'));
-    
-    const navItem = document.querySelector(`.nav-item[data-section="${sectionId}"]`);
-    const section = document.getElementById(sectionId);
-    
-    if (navItem && section) {
-      navItem.classList.add('active');
-      section.classList.add('active');
-    }
-    
+    const hasSection = Array.from(elements.navItems).some(item => item.dataset.section === sectionId);
+    const activeSectionId = hasSection ? sectionId : 'api';
+
+    elements.navItems.forEach(item => {
+      const active = item.dataset.section === activeSectionId;
+      item.classList.toggle('active', active);
+      if (active) {
+        item.setAttribute('aria-current', 'page');
+      } else {
+        item.removeAttribute('aria-current');
+      }
+    });
+    elements.sections.forEach(section => {
+      section.classList.toggle('active', section.id === activeSectionId);
+    });
+
     // 仅在主题样式页显示编辑器侧边栏
+    const showThemeEditor = activeSectionId === 'style';
     if (elements.themeEditorSidebar) {
-      elements.themeEditorSidebar.style.display = sectionId === 'style' ? '' : 'none';
+      elements.themeEditorSidebar.style.display = showThemeEditor ? '' : 'none';
     }
+    elements.optionsContainer?.classList.toggle('theme-editor-open', showThemeEditor);
   }
 
   // 从 hash 加载页面
   function loadSectionFromHash() {
-    const hash = window.location.hash.slice(1); // 去掉 #
-    if (hash) {
-      const section = document.getElementById(hash);
-      if (section) {
-        switchToSection(hash);
-      }
-    }
+    switchToSection(window.location.hash.slice(1));
   }
 
   // 事件绑定
@@ -1958,7 +2160,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // API 节点相关事件
     if (elements.addEndpointBtn) {
-      elements.addEndpointBtn.addEventListener('click', () => openEndpointModal());
+      elements.addEndpointBtn.addEventListener('click', () => openEndpointModal(null, elements.addEndpointBtn));
     }
 
     if (elements.saveEndpointBtn) {
@@ -1987,11 +2189,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         const presetId = elements.endpointPreset.value;
         if (presetId && API_PRESETS[presetId]) {
           const preset = API_PRESETS[presetId];
+          try {
+            if (elements.endpointUrl.value && new URL(elements.endpointUrl.value).origin !== new URL(preset.endpoint).origin) {
+              elements.endpointApiKey.value = '';
+            }
+          } catch {
+            elements.endpointApiKey.value = '';
+          }
           elements.endpointName.value = preset.name;
           elements.endpointUrl.value = preset.endpoint;
           elements.endpointModel.value = preset.model;
           elements.endpointQpm.value = preset.qpm;
-          // API 密钥保持不变，让用户手动输入
+          updateEndpointUrlHint();
         }
       });
     }
@@ -2001,8 +2210,43 @@ document.addEventListener('DOMContentLoaded', async () => {
       elements.toggleEndpointApiKey.addEventListener('click', () => {
         const type = elements.endpointApiKey.type === 'password' ? 'text' : 'password';
         elements.endpointApiKey.type = type;
+        elements.toggleEndpointApiKey.setAttribute('aria-label', type === 'password' ? '显示 API 密钥' : '隐藏 API 密钥');
       });
     }
+
+    // 地址输入时实时提示实际请求地址
+    if (elements.endpointUrl) {
+      elements.endpointUrl.addEventListener('input', updateEndpointUrlHint);
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (!elements.endpointModal?.classList.contains('show')) return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeEndpointModal();
+        return;
+      }
+
+      if (e.key !== 'Tab') return;
+
+      const focusable = getEndpointModalFocusableElements();
+      if (focusable.length === 0) {
+        e.preventDefault();
+        elements.endpointModal.focus();
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const activeElement = document.activeElement;
+      if (!focusable.includes(activeElement) ||
+          (e.shiftKey && activeElement === first) ||
+          (!e.shiftKey && activeElement === last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
+    });
 
     // 点击弹窗背景关闭（仅完整外部点击才关闭）
     if (elements.endpointModal) {
@@ -2084,55 +2328,46 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     // 清空按钮
-    elements.clearLearnedBtn.addEventListener('click', () => {
+    elements.clearLearnedBtn.addEventListener('click', async () => {
       if (confirm('确定要清空所有已学会词汇吗？')) {
-        chrome.runtime.sendMessage({ action: 'clearLearnedWords' }, () => {
-          loadSettings();
-          debouncedSave(200);
-        });
+        await clearData('clearLearnedWords');
       }
     });
 
-    elements.clearMemorizeBtn.addEventListener('click', () => {
+    elements.clearMemorizeBtn.addEventListener('click', async () => {
       if (confirm('确定要清空需记忆列表吗？')) {
-        chrome.runtime.sendMessage({ action: 'clearMemorizeList' }, () => {
-          loadSettings();
-          debouncedSave(200);
-        });
+        await clearData('clearMemorizeList');
       }
     });
 
-    elements.clearCacheBtn.addEventListener('click', () => {
+    elements.clearCacheBtn.addEventListener('click', async () => {
       if (confirm('确定要清空词汇缓存吗？')) {
-        chrome.runtime.sendMessage({ action: 'clearCache' }, () => {
-          loadSettings();
-          debouncedSave(200);
-        });
+        await clearData('clearCache');
       }
     });
+
+    async function clearData(action, extra = {}) {
+      try {
+        const result = await chrome.runtime.sendMessage({ action, ...extra });
+        if (!result?.success) throw new Error(result?.error || '操作失败');
+        loadSettings();
+        return true;
+      } catch (error) {
+        showGlobalToast('操作失败，请重试', 'error');
+        return false;
+      }
+    }
 
     // 统计重置
-    elements.resetTodayBtn.addEventListener('click', () => {
-      chrome.storage.sync.set({ todayWords: 0 }, () => {
-        loadSettings();
-        debouncedSave(200);
-      });
+    elements.resetTodayBtn.addEventListener('click', async () => {
+      await clearData('resetStats', { todayOnly: true });
     });
 
-    elements.resetAllBtn.addEventListener('click', () => {
+    elements.resetAllBtn.addEventListener('click', async () => {
       if (confirm('确定要重置所有数据吗？这将清空所有统计和词汇列表。')) {
-        chrome.storage.sync.set({
-          totalWords: 0,
-          todayWords: 0,
-          cacheHits: 0,
-          cacheMisses: 0
-        });
-        // 词汇列表存储在 local 中
-        chrome.storage.local.set({ learnedWords: [], memorizeList: [] });
-        chrome.storage.local.remove('vocabmeld_word_cache', () => {
-          loadSettings();
-          debouncedSave(200);
-        });
+        for (const action of ['clearLearnedWords', 'clearMemorizeList', 'clearCache', 'resetStats']) {
+          if (!await clearData(action)) break;
+        }
       }
     });
 
@@ -2272,8 +2507,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           return true;
         });
       }
-      if (Object.keys(syncUpdates).length > 0) await chrome.storage.sync.set(syncUpdates);
-      if (Object.keys(localUpdates).length > 0) await chrome.storage.local.set(localUpdates);
+      const result = await chrome.runtime.sendMessage({ action: 'restoreData', syncUpdates, localUpdates });
+      if (!result?.success) throw new Error(result?.error || '恢复失败');
     }
 
     async function webdavRequest(method, body) {
@@ -2325,7 +2560,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       try {
         const response = await webdavRequest('GET');
         const blob = await response.blob();
-        if (blob.size > 10 * 1024 * 1024) throw new Error('备份文件超过 10 MB');
+        if (blob.size > MAX_BACKUP_BYTES) throw new Error('备份文件超过 10 MB');
         const data = JSON.parse(await blob.text());
         await restoreBackupData(data);
         alert('恢复成功！页面将刷新。');
@@ -2343,26 +2578,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     elements.importFileInput.addEventListener('change', async (e) => {
-      const file = e.target.files[0];
+      const input = e.target;
+      const file = input.files[0];
       if (!file) return;
 
       try {
+        if (file.size > MAX_BACKUP_BYTES) throw new Error('备份文件超过 10 MB');
         const text = await file.text();
         const data = JSON.parse(text);
 
-        if (!confirm('导入将覆盖现有数据，确定继续吗？')) {
-          return;
-        }
+        if (!confirm('导入将覆盖现有数据，确定继续吗？')) return;
         await restoreBackupData(data);
 
         alert('导入成功！页面将刷新。');
         location.reload();
       } catch (err) {
         alert('导入失败：' + err.message);
+      } finally {
+        // 无论成功、取消还是失败都重置，保证再次选择同一个文件还能触发 change
+        input.value = '';
       }
-
-      // 重置文件输入
-      e.target.value = '';
     });
 
     // ============ 主题样式事件 ============
@@ -2370,10 +2605,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     elements.colorThemeRadios.forEach(radio => {
       radio.addEventListener('change', () => {
         const themeId = radio.value;
-        const theme = themeId === 'custom' && customTheme ? customTheme : BUILT_IN_THEMES[themeId];
-        if (theme) {
-          updatePreviewColors(theme);
-        }
+        updatePreviewColors(getColorTheme(themeId));
         updateThemeEditorState(themeId);
         debouncedSave(200);
       });
@@ -2392,7 +2624,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           const selectedThemeId = document.querySelector('input[name="colorTheme"]:checked')?.value;
           if (selectedThemeId && selectedThemeId !== 'default') {
             // 更新当前选中的主题
-            BUILT_IN_THEMES[selectedThemeId] = parsed;
+            if (selectedThemeId === 'custom') {
+              customTheme = parsed;
+              syncCustomThemeOption();
+            } else {
+              BUILT_IN_THEMES[selectedThemeId] = parsed;
+            }
             updatePreviewColors(parsed);
             updateThemeEditorState(selectedThemeId);
             saveSettings();
@@ -2409,7 +2646,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 导出主题按钮
     elements.exportThemeBtn?.addEventListener('click', () => {
       const selectedTheme = document.querySelector('input[name="colorTheme"]:checked')?.value;
-      const theme = selectedTheme === 'custom' && customTheme ? customTheme : BUILT_IN_THEMES[selectedTheme];
+      const theme = getColorTheme(selectedTheme);
       if (theme) {
         const css = generateThemeCss(theme);
         navigator.clipboard.writeText(css).then(() => {
@@ -2448,7 +2685,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // 默认紫不可修改
       if (selectedThemeId === 'default') return;
       
-      const name = elements.themeNameInput.value.trim() || BUILT_IN_THEMES[selectedThemeId]?.name || '自定义';
+      const name = elements.themeNameInput.value.trim() || getColorTheme(selectedThemeId).name || '自定义';
       const primary = elements.primaryColor.value;
       
       const updatedTheme = {
@@ -2466,7 +2703,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       };
       
       // 更新内置主题
-      BUILT_IN_THEMES[selectedThemeId] = updatedTheme;
+      if (selectedThemeId === 'custom') {
+        customTheme = updatedTheme;
+      } else {
+        BUILT_IN_THEMES[selectedThemeId] = updatedTheme;
+      }
       
       // 更新显示
       elements.themeEditorTitle.textContent = name;
@@ -2480,12 +2721,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         previewEl.style.setProperty('--preview-bg', updatedTheme.hoverBg);
         previewEl.style.setProperty('--underline-width', updatedTheme.underlineWidth);
         previewEl.style.setProperty('--underline-style', updatedTheme.underlineStyle);
-        if (updatedTheme.wordColor) {
-          previewEl.style.setProperty('--word-color', updatedTheme.wordColor);
-        }
-        if (updatedTheme.originalColor) {
-          previewEl.style.setProperty('--original-color', updatedTheme.originalColor);
-        }
+        // 置空即移除变量，卡片回落到默认样式
+        previewEl.style.setProperty('--word-color', updatedTheme.wordColor || '');
+        previewEl.style.setProperty('--original-color', updatedTheme.originalColor || '');
       }
       
       // 更新名称
@@ -2511,6 +2749,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // 监听 storage 变化（实时响应其他页面的主题切换）
   chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'sync') {
+      for (const [key, input] of [['excludedSites', elements.excludedSitesInput], ['allowedSites', elements.allowedSitesInput]]) {
+        if (changes[key] && !dirtySiteInputs.has(input)) {
+          input.value = (changes[key].newValue || []).join('\n');
+        }
+      }
+    }
     if (areaName === 'sync' && changes.theme) {
       const newTheme = changes.theme.newValue;
       applyTheme(newTheme);
