@@ -57,9 +57,11 @@
 2. Choose a preset service (DeepSeek recommended) or custom configuration
 3. Enter your API key and test the connection
 
+The API URL can be the full endpoint (e.g. `https://api.deepseek.com/chat/completions`) or a base URL ending in `/v1` (e.g. `https://dashscope.aliyuncs.com/compatible-mode/v1`); the path is completed automatically.
+
 For an HTTP 403, check API key permissions and, if your provider restricts cross-origin requests (such as Octopus), allow the extension origin shown by the connection test. Other server rules can also cause 403 responses.
 
-Configuration exports omit API keys by default. Re-enter them after importing, or explicitly include them and keep the backup secure.
+Configuration exports omit API keys by default. Re-enter them after importing, or explicitly include them and keep the backup secure. Local imports and WebDAV restores accept backup files up to 10 MB.
 
 Under More, manually upload or restore a WebDAV backup using the full HTTPS file URL and credentials. Uploading overwrites the remote file. Credentials are not saved, and the export options also apply to WebDAV backups. Redirects are not supported.
 
@@ -118,8 +120,9 @@ Under More, manually upload or restore a WebDAV backup using the full HTTPS file
 
 ## 🔒 Privacy Policy
 
-- **Local Storage**: All data stored locally in browser, no server uploads
-- **API Requests**: Only send text snippets to your configured AI service during translation
+- **Browser Storage**: Settings use browser sync storage and may sync with your browser account; word lists and caches are stored locally
+- **Translation and Dictionary**: Text snippets are sent to your configured AI service for translation. English words are looked up with Youdao or Wiktionary after replacement
+- **Backups**: A manual WebDAV upload sends the selected data to the server you specify
 - **You're in Control**: API keys provided and managed by you
 - **No Tracking**: No analytics, tracking, or advertising code
 

@@ -1,6 +1,6 @@
 # VocabMeld 技术文档
 
-本文档详细描述 VocabMeld 的技术实现方案，可作为复刻或二次开发的参考。
+本文档描述当前实现的技术方案，可作为复刻或二次开发的参考；改动代码后请同步更新这里。
 
 ---
 
@@ -9,12 +9,15 @@
 - [项目结构](#项目结构)
 - [技术栈](#技术栈)
 - [架构设计](#架构设计)
-- [核心模块实现](#核心模块实现)
+- [核心流程](#核心流程)
 - [LLM Prompt 设计](#llm-prompt-设计)
 - [数据结构设计](#数据结构设计)
 - [存储方案](#存储方案)
 - [性能优化策略](#性能优化策略)
 - [开发指南](#开发指南)
+- [权限说明](#权限说明)
+- [关键实现细节](#关键实现细节)
+- [CEFR 难度体系](#cefr-难度体系)
 
 ---
 
@@ -22,502 +25,205 @@
 
 ```
 VocabMeld/
-├── _locales/                    # 国际化
+├── _locales/                    # 扩展名称与描述的国际化
 │   ├── en/messages.json
 │   └── zh_CN/messages.json
+├── assets/                      # README 用的截图与打赏图，扩展运行时不加载
 ├── css/
 │   ├── content.css              # 注入页面的样式（替换词汇、悬浮卡片）
 │   ├── options.css              # 设置页面样式
 │   └── popup.css                # 弹出窗口样式
-├── icons/
-│   └── icon.svg                 # 扩展图标
+├── icons/                       # 扩展图标，icon.svg 为源文件
 ├── js/
-│   ├── background.js            # Service Worker（API 代理、TTS、右键菜单）
-│   ├── content.js               # 内容脚本（核心翻译逻辑，约 2500 行）
+│   ├── background.js            # Service Worker：节点轮询、API 与词典代理、TTS、右键菜单、存储串行队列
+│   ├── content.js               # 内容脚本：分段、翻译、替换、词卡（约 2900 行）
 │   ├── options.js               # 设置页面脚本
-│   ├── popup.js                 # 弹出窗口脚本
-│   ├── core/
-│   │   ├── config.js            # 配置常量
-│   │   └── storage.js           # 存储服务封装
-│   └── services/
-│       ├── cache-service.js     # LRU 缓存服务
-│       ├── content-segmenter.js # 页面内容分段器
-│       └── text-replacer.js     # DOM 文本替换器
+│   └── popup.js                 # 弹出窗口脚本
+├── scripts/build.js             # 打包前检查与图标生成器
+├── tests/                       # node --test 回归测试
 ├── manifest.json                # Manifest V3 配置
 ├── options.html                 # 设置页面
 ├── popup.html                   # 弹出窗口
 └── package.json
 ```
 
+扩展没有打包步骤：manifest 与页面直接引用源码文件，四个脚本各自独立，不共享模块。
+
 ---
 
 ## 技术栈
 
 - **Chrome Extension Manifest V3**
-- **Vanilla JavaScript (ES6+)**：无框架依赖，便于维护
+- **Vanilla JavaScript (ES6+)**：无框架、无打包器
 - **CSS Variables + Modern CSS**：动态主题支持
-- **Chrome Storage API**：`sync` 用于配置，`local` 用于缓存
-- **Chrome TTS API**：文本转语音
-- **Intersection Observer API**：视口检测，懒加载优化
+- **Chrome Storage API**：sync 存配置，local 存词表、缓存与节点用量
+- **Chrome TTS API**：单词发音，页面内回退到 Web Speech
+- **Intersection Observer API**：视口检测，懒加载
 - **MutationObserver API**：监听 DOM 变化，处理动态内容
 
 ---
 
 ## 架构设计
 
-### 整体架构
-
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Chrome Extension                          │
-├─────────────────┬───────────────────────┬───────────────────────┤
-│   Background    │    Content Script     │     Options/Popup     │
-│   (Service      │    (注入到网页)        │     (扩展页面)         │
-│    Worker)      │                       │                       │
-├─────────────────┼───────────────────────┼───────────────────────┤
-│ • API 代理      │ • DOM 处理            │ • 配置管理            │
-│ • TTS 朗读      │ • 文本分段            │ • 词汇管理            │
-│ • 右键菜单      │ • LLM 调用            │ • 统计展示            │
-│ • 快捷键        │ • 缓存管理            │ • 主题设置            │
-│ • 消息路由      │ • 用户交互            │                       │
-└─────────────────┴───────────────────────┴───────────────────────┘
-                            ↓
-              ┌─────────────────────────────┐
-              │      Chrome Storage         │
-              ├─────────────┬───────────────┤
-              │    sync     │    local      │
-              │  (配置同步)  │  (本地缓存)   │
-              └─────────────┴───────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│                          Chrome 扩展                           │
+├───────────────┬─────────────────────────┬─────────────────────┤
+│  background   │     content script      │   options / popup   │
+│ (Service      │     (注入网页)           │   (扩展页面)         │
+│  Worker)      │                         │                     │
+├───────────────┼─────────────────────────┼─────────────────────┤
+│ • 节点轮询     │ • 视口懒加载与分段        │ • 配置读写           │
+│ • API 代理     │ • 语言检测与候选词提取     │ • 词汇与缓存管理      │
+│ • 词典代理     │ • 文本替换与词卡          │ • 备份与恢复         │
+│ • TTS         │ • 词缓存与统计            │ • 主题编辑           │
+│ • 存储串行队列  │                         │                     │
+└───────────────┴─────────────────────────┴─────────────────────┘
 ```
 
-### 页面处理流程
+数据流：
 
-```
-页面加载
-    ↓
-加载配置 & 缓存
-    ↓
-检查站点规则（黑/白名单）
-    ↓
-┌─────────────────────────────────────┐
-│         页面内容分段                 │
-│  • 遍历 DOM 查找文本容器             │
-│  • 生成内容指纹防重复                │
-│  • 视口优先处理                      │
-└─────────────────────────────────────┘
-    ↓
-┌─────────────────────────────────────┐
-│         词汇过滤                     │
-│  • 检测页面语言                      │
-│  • 排除已学会词汇                    │
-│  • 排除停用词/代码                   │
-└─────────────────────────────────────┘
-    ↓
-┌─────────────────────────────────────┐
-│         缓存命中检查                 │
-│  • 缓存命中 → 直接替换               │
-│  • 缓存未命中 → 发送 LLM 请求        │
-└─────────────────────────────────────┘
-    ↓
-┌─────────────────────────────────────┐
-│         LLM 翻译请求                 │
-│  • 构造 Prompt                      │
-│  • 调用 API（通过 background）       │
-│  • 解析返回的 JSON                  │
-└─────────────────────────────────────┘
-    ↓
-┌─────────────────────────────────────┐
-│         难度过滤                     │
-│  • 根据用户设置过滤词汇等级          │
-│  • 只保留 >= 用户等级的词汇          │
-└─────────────────────────────────────┘
-    ↓
-┌─────────────────────────────────────┐
-│         DOM 替换                     │
-│  • Range API 精确定位               │
-│  • 创建替换元素                      │
-│  • 应用主题样式                      │
-└─────────────────────────────────────┘
-    ↓
-更新缓存 & 统计
-```
+1. content script 收集进入视口的容器，切成段落，按语言分组，每组发一次 `apiRequest`；请求体只有 `messages`，不携带端点与密钥。
+2. background 从存储里挑一个已启用且未超 QPM 的节点调用 API，失败时换下一个节点重试，最多 3 次。
+3. content script 先应用缓存命中的词，再应用接口返回的词；缓存与统计的写入都经后台串行队列合并，避免多标签页互相覆盖。
 
 ---
 
-## 核心模块实现
+## 核心流程
 
-### 1. 内容分段器 (ContentSegmenter)
+### 1. 页面分段与懒加载
 
-负责将页面内容智能分段，平衡处理批次大小和上下文相关性。
+`setupIntersectionObserver()` 用 `rootMargin: 500px` 观察容器，进入视口的容器进入 `pendingContainers`；`processPendingContainers`（防抖 100ms）每轮最多取 20 个容器（`MAX_SEGMENTS_PER_BATCH`）。
 
-```javascript
-// 核心配置
-const CONFIG = {
-  minSegmentLength: 50,    // 最小分段长度
-  maxSegmentLength: 2000,  // 最大分段长度
-  maxSegmentsPerBatch: 20  // 每批最多处理段落数
-};
+每个容器：
 
-// 需要跳过的标签和类名
-const SKIP_TAGS = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'IFRAME', 'CODE', 'PRE', 'KBD', 'TEXTAREA', 'INPUT', 'SELECT', 'BUTTON'];
-const SKIP_CLASSES = ['vocabmeld-translated', 'vocabmeld-tooltip', 'hljs', 'code', 'syntax'];
+- 文本少于 20 个字符，或 `isCodeText()` 判定为代码时跳过
+- 用 `generateFingerprint(text, getElementPath(container))` 去重，处理过的指纹不再处理
+- 已学会的词先从文本里剔除，再交给接口
+- 段落文本最多取前 2000 个字符
 
-// 文本容器识别
-const BLOCK_TAGS = ['P', 'DIV', 'ARTICLE', 'SECTION', 'LI', 'TD', 'TH', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SPAN', 'BLOCKQUOTE'];
-```
+### 2. 批处理与请求节奏
 
-**关键方法：**
+- 每个请求最多合并 5 个段落（`MAX_SEGMENTS_PER_REQUEST`），请求之间间隔 1 秒（`REQUEST_INTERVAL_MS`）
+- `processBatchSegments()` 先按 `detectLanguage()` 分组，同语言的段落合并成一次请求；不同语言混在一起时，语言判断会被数量占优的那种带偏
+- 每轮处理都带着 `processingGeneration`，禁用扩展或站点规则变化后，在途结果会被丢弃
 
-```javascript
-// 1. 检查节点是否应跳过
-shouldSkipNode(node) {
-  // 跳过特定标签
-  // 跳过特定类名
-  // 跳过隐藏元素（使用 offsetParent 快速检测）
-  // 跳过可编辑元素
-  // 跳过已处理元素
-}
+### 3. 词缓存
 
-// 2. 生成内容指纹（防重复处理）
-generateFingerprint(text, path) {
-  const content = text.slice(0, 100).trim();
-  let hash = 0;
-  const str = content + path;
-  for (let i = 0; i < str.length; i++) {
-    const char = str.charCodeAt(i);
-    hash = ((hash << 5) - hash) + char;
-    hash = hash & hash;
-  }
-  return hash.toString(36);
-}
+- 内存里是一个 Map，键为 `word:sourceLang:targetLang`（词统一小写），访问时移到末尾实现 LRU，超出 `cacheMaxSize` 淘汰最早的
+- 持久化不直接写存储，而是把脏键交给后台 `mergeWordCache` 串行合并
+- 中文少于 2 个字、纯 ASCII 英文少于 5 个字符的词不入缓存
+- 缓存保存所有难度的词，展示时再按用户区间过滤
 
-// 3. 检测代码文本
-isCodeText(text) {
-  const codePatterns = [
-    /^(const|let|var|function|class|import|export|return)\s/,
-    /[{}();]\s*$/,
-    /^\s*(\/\/|\/\*|\*|#)/,
-    /\w+\.\w+\(/,
-    /console\./,
-    /https?:\/\//
-  ];
-  return codePatterns.some(pattern => pattern.test(text.trim()));
-}
-```
+### 4. 文本替换与词卡
 
-### 2. LRU 缓存服务 (CacheService)
+- `applyReplacements()` 用 Range API 精确替换文本节点，`renderReplacementContent()` 按翻译样式生成译文与原文
+- 替换词带 `tabindex=0`；词卡挂在 body 末尾，Tab 进不去，所以回车或空格会把焦点送进词卡，词卡嵌在链接或按钮里时保留宿主的激活行为
+- 词卡位置由 `getTooltipPosition()` 计算，保证不越出视口
+- `getDictionaryWord()` 统一词卡查询词与 `prefetchDictionaryData()` 的预取词，避免预取与展示查的不是同一个词
 
-使用 Map 实现的 LRU 缓存，支持持久化。
+### 5. 语言检测
 
-```javascript
-class CacheService {
-  constructor() {
-    this.cache = new Map();  // Map 保证插入顺序
-    this.maxSize = 2000;     // 可配置：500-10000
-  }
+`detectLanguage()` 先按字符集比例判断日、韩、中，其余交给 `detectLatinLanguage()`：拉丁字母语言用高频虚词区分英、法、德、西。
 
-  // 生成缓存键
-  generateKey(word, sourceLang, targetLang) {
-    return `${word.toLowerCase()}:${sourceLang}:${targetLang}`;
-  }
+- 唯一词数少于 5 直接返回英语，避免单个词误判
+- 命中数不少于 4，或不少于 2 且命中比例不低于 10%，并且高于英语得分时才认定为该语言
 
-  // 获取缓存（LRU：访问时移到末尾）
-  get(word, sourceLang, targetLang) {
-    const key = this.generateKey(word, sourceLang, targetLang);
-    const item = this.cache.get(key);
-    if (item) {
-      this.cache.delete(key);
-      this.cache.set(key, item);  // 移到末尾
-      return item;
-    }
-    return null;
-  }
+### 6. 难度与强度
 
-  // 设置缓存（超出容量时淘汰最早的）
-  async set(word, sourceLang, targetLang, data) {
-    const key = this.generateKey(word, sourceLang, targetLang);
-    
-    if (this.cache.has(key)) {
-      this.cache.delete(key);
-    }
-    
-    // 淘汰策略：删除最早的（Map 迭代器的第一个）
-    while (this.cache.size >= this.maxSize) {
-      const firstKey = this.cache.keys().next().value;
-      this.cache.delete(firstKey);
-    }
-    
-    this.cache.set(key, {
-      translation: data.translation,
-      phonetic: data.phonetic || '',
-      difficulty: data.difficulty || 'B1',
-      timestamp: Date.now()
-    });
-    
-    await this.persist();  // 异步持久化
-  }
-
-  // 批量检查缓存
-  checkWords(words, sourceLang, targetLang) {
-    const cached = new Map();
-    const uncached = [];
-    
-    for (const word of words) {
-      const item = this.get(word, sourceLang, targetLang);
-      if (item) {
-        cached.set(word, item);
-      } else {
-        uncached.push(word);
-      }
-    }
-    
-    return { cached, uncached };
-  }
-}
-```
-
-### 3. 文本替换器 (TextReplacer)
-
-使用 Range API 精确替换文本节点。
-
-```javascript
-class TextReplacer {
-  // 在文本节点中查找并替换
-  replaceInTextNode(textNode, original, translation, phonetic, difficulty) {
-    const text = textNode.textContent;
-    
-    // 创建正则匹配（支持中英文边界）
-    const escapedOriginal = original.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(
-      `(^|[\\s，。、；：""''（）\\[\\]【】])${escapedOriginal}([\\s，。、；：""''（）\\[\\]【】]|$)`, 
-      'i'
-    );
-    
-    const match = regex.exec(text);
-    if (!match) {
-      // 尝试简单匹配（针对中文）
-      const simpleIndex = text.indexOf(original);
-      if (simpleIndex === -1) return false;
-      return this.performReplacement(textNode, simpleIndex, original, translation, phonetic, difficulty);
-    }
-
-    const startIndex = match.index + match[1].length;
-    return this.performReplacement(textNode, startIndex, original, translation, phonetic, difficulty);
-  }
-
-  // 执行 DOM 替换
-  performReplacement(textNode, startIndex, original, translation, phonetic, difficulty) {
-    try {
-      const range = document.createRange();
-      range.setStart(textNode, startIndex);
-      range.setEnd(textNode, startIndex + original.length);
-
-      // 验证范围内容
-      if (range.toString().toLowerCase() !== original.toLowerCase()) {
-        return false;
-      }
-
-      // 创建替换元素
-      const wrapper = this.createReplacementElement(original, translation, phonetic, difficulty);
-
-      // 执行替换
-      range.deleteContents();
-      range.insertNode(wrapper);
-      return true;
-    } catch (error) {
-      return false;
-    }
-  }
-
-  // 创建替换元素
-  createReplacementElement(original, translation, phonetic, difficulty) {
-    const wrapper = document.createElement('span');
-    wrapper.className = 'vocabmeld-translated';
-    wrapper.setAttribute('data-original', original);
-    wrapper.setAttribute('data-translation', translation);
-    wrapper.setAttribute('data-phonetic', phonetic || '');
-    wrapper.setAttribute('data-difficulty', difficulty || 'B1');
-    
-    // 根据配置生成不同样式
-    // translation-original: 译文(原文)
-    // translation-only: 仅译文
-    // original-translation: 原文(译文)
-    wrapper.innerHTML = `<span class="vocabmeld-word">${translation}</span><span class="vocabmeld-original">(${original})</span>`;
-    
-    return wrapper;
-  }
-}
-```
-
-### 4. 语言检测
-
-```javascript
-function detectLanguage(text) {
-  const chineseRegex = /[\u4e00-\u9fff]/g;
-  const japaneseRegex = /[\u3040-\u309f\u30a0-\u30ff]/g;
-  const koreanRegex = /[\uac00-\ud7af]/g;
-  const latinRegex = /[a-zA-Z]/g;
-
-  const chineseCount = (text.match(chineseRegex) || []).length;
-  const japaneseCount = (text.match(japaneseRegex) || []).length;
-  const koreanCount = (text.match(koreanRegex) || []).length;
-  const latinCount = (text.match(latinRegex) || []).length;
-  const total = chineseCount + japaneseCount + koreanCount + latinCount || 1;
-
-  if (japaneseCount / total > 0.1) return 'ja';
-  if (koreanCount / total > 0.1) return 'ko';
-  if (chineseCount / total > 0.3) return 'zh';
-  return 'en';
-}
-```
-
-### 5. CEFR 难度过滤
-
-```javascript
-const CEFR_LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
-
-// 只显示落在用户选择的难度区间内的词汇
-function isDifficultyCompatible(wordDifficulty, difficultyRange) {
-  const wordIdx = CEFR_LEVELS.indexOf(wordDifficulty);
-  if (!difficultyRange) return wordIdx >= 0;
-  const minIdx = CEFR_LEVELS.indexOf(difficultyRange.min || 'A1');
-  const maxIdx = CEFR_LEVELS.indexOf(difficultyRange.max || 'C2');
-  const start = Math.min(minIdx, maxIdx, CEFR_LEVELS.length - 1);
-  const end = Math.max(minIdx, maxIdx, 0);
-  return wordIdx >= start && wordIdx <= end;
-}
-```
-
-### 6. 替换强度控制
-
-```javascript
-const INTENSITY_CONFIG = {
-  low:    { maxPerParagraph: 4 },   // 较少
-  medium: { maxPerParagraph: 8 },   // 适中
-  high:   { maxPerParagraph: 14 }   // 较多
-};
-```
+- `isDifficultyCompatible()` 把 CEFR 等级换算成索引，判断是否落在用户区间内
+- `INTENSITY_CONFIG` 控制每段替换词数：较少 4 个、适中 8 个、较多 14 个
 
 ---
 
 ## LLM Prompt 设计
 
-### 翻译请求 Prompt
+### 翻译请求
+
+content script 发给后台的请求体：
 
 ```javascript
-function buildTranslationPrompt(text, sourceLang, targetLang, difficultyRange, maxWords) {
-  const label = difficultyRange.min === difficultyRange.max 
-    ? difficultyRange.min 
-    : `${difficultyRange.min}-${difficultyRange.max}`;
-  return `You are a vocabulary learning assistant. Analyze the following text and select ${maxWords} vocabulary words to translate.
-
-Rules:
-1. Select vocabulary strictly within the ${label} CEFR range
-2. Avoid: proper nouns, numbers, URLs, code, single letters
-3. Prefer: common words with educational value
-4. For each word, provide:
-   - original: the word as it appears in text
-   - translation: translation to ${targetLang}
-   - phonetic: IPA pronunciation of the ${sourceLang === 'en' ? 'original' : 'translation'}
-   - difficulty: CEFR level (A1-C2)
-
-Text: "${text}"
-
-Respond in JSON format:
 {
-  "words": [
-    {"original": "example", "translation": "例子", "phonetic": "/ɪɡˈzæmpəl/", "difficulty": "A2"},
-    ...
-  ]
-}`;
+  messages: [
+    { role: 'system', content: '你是一个专业的语言学习助手。始终返回有效的 JSON 格式。' },
+    { role: 'user', content: prompt }
+  ],
+  temperature: 0.3,
+  max_tokens: 8192
 }
 ```
+
+`prompt` 要求模型只返回 JSON 数组，每个元素包含 `original`、`translation`、`phonetic`、`difficulty`，并给出目标词数、难度区间与翻译方向。
 
 ### 响应解析
 
-```javascript
-function parseTranslationResponse(responseText) {
-  try {
-    // 提取 JSON 部分（处理可能的 markdown 代码块）
-    let jsonStr = responseText;
-    const jsonMatch = responseText.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (jsonMatch) {
-      jsonStr = jsonMatch[1];
-    }
-    
-    const data = JSON.parse(jsonStr);
-    return data.words || [];
-  } catch (error) {
-    console.error('[VocabMeld] Failed to parse LLM response:', error);
-    return [];
-  }
-}
-```
+- 先 `JSON.parse`，失败则从文本里匹配最外层的数组片段
+- 用 `isValidTranslationItem()` 过滤掉缺 `original` 或 `translation` 的条目
+- 接口失败时段落不会标记为已处理，下一轮可以重试
 
 ---
 
 ## 数据结构设计
 
-### 缓存项结构
+### 缓存项
 
 ```typescript
 interface CacheItem {
-  key: string;           // "word:sourceLang:targetLang"
-  translation: string;   // 翻译结果
-  phonetic: string;      // 音标
+  key: string;           // word:sourceLang:targetLang
+  translation: string;
+  phonetic: string;
   difficulty: string;    // CEFR 等级
-  timestamp: number;     // 时间戳
+  timestamp: number;
 }
 ```
 
-### 已学会词汇结构
+### 已学会词汇与需记忆词汇
 
 ```typescript
 interface LearnedWord {
   original: string;      // 原词
-  word: string;          // 翻译
-  difficulty: string;    // 难度等级
-  addedAt: number;       // 添加时间戳
+  word: string;          // 译文
+  difficulty: string;
+  addedAt: number;
 }
-```
 
-### 需记忆词汇结构
-
-```typescript
 interface MemorizeWord {
-  word: string;          // 词汇
-  translation?: string;  // 翻译（可能尚未翻译）
-  phonetic?: string;     // 音标
-  difficulty?: string;   // 难度
-  addedAt: number;       // 添加时间戳
+  word: string;          // 要记住的词
+  translation?: string;
+  phonetic?: string;
+  difficulty?: string;
+  addedAt: number;
 }
 ```
 
-### 页面分段结构
+### API 节点
 
 ```typescript
-interface PageSegment {
-  element: HTMLElement;  // DOM 元素引用
-  text: string;          // 文本内容（最多 2000 字符）
-  fingerprint: string;   // 内容指纹
-  path: string;          // DOM 路径
+interface ApiEndpoint {
+  id: string;
+  name: string;
+  endpoint: string;
+  apiKey: string;
+  model: string;
+  qpm: number;           // 0 表示不限速
+  enabled: boolean;
 }
 ```
 
-### 主题配置结构
+### 主题配置
 
 ```typescript
 interface ThemeConfig {
   primary: string;           // 主色调
   underline: string;         // 下划线颜色
   hoverBg: string;           // 悬停背景色
-  tooltipWord: string;       // 卡片单词颜色
-  underlineWidth: string;    // 下划线宽度
-  underlineStyle: string;    // 下划线样式 (solid/dashed/dotted/wavy)
-  wordColor: string;         // 译文颜色（空=保持原样）
-  originalColor: string;     // 原文颜色（空=保持原样）
-  cardBg?: string;           // 卡片背景色（暗色）
-  cardBgLight?: string;      // 卡片背景色（亮色）
+  tooltipWord: string;       // 词卡单词颜色
+  underlineWidth: string;
+  underlineStyle: string;    // solid / dashed / dotted / wavy
+  wordColor: string;         // 译文颜色，空表示保持原样
+  originalColor: string;     // 原文颜色，空表示保持原样
+  cardBg?: string;
+  cardBgLight?: string;
 }
 ```
 
@@ -525,129 +231,48 @@ interface ThemeConfig {
 
 ## 存储方案
 
-### chrome.storage.sync（同步存储，有配额限制）
+### chrome.storage.sync（配置，有配额限制）
 
 | 键名 | 类型 | 说明 |
 |------|------|------|
-| apiEndpoint | string | API 端点 |
-| apiKey | string | API 密钥 |
-| modelName | string | 模型名称 |
-| nativeLanguage | string | 母语 |
-| targetLanguage | string | 学习语言 |
-| difficultyLevel | string | 难度等级 |
-| difficultyRange | object | 难度区间 { min, max } |
-| intensity | string | 替换强度 |
-| autoProcess | boolean | 自动处理 |
-| showPhonetic | boolean | 显示音标 |
-| translationStyle | string | 翻译样式 |
+| apiEndpoints | ApiEndpoint[] | 节点列表 |
+| apiEndpoint / apiKey / modelName | string | 当前启用节点的镜像，供旧版本兼容 |
+| nativeLanguage / targetLanguage | string | 母语与学习语言 |
+| difficultyLevel / difficultyRange | string / object | 难度与区间 |
+| intensity / processMode | string | 替换强度、处理范围 |
+| autoProcess / showPhonetic / showAddMemorize | boolean | 行为开关 |
+| dictionaryType / translationStyle | string | 词典类型、翻译样式 |
+| cacheMaxSize | number | 缓存上限 |
+| theme / colorTheme | string | 界面主题与配色 |
+| customTheme / customizedThemes | object | 旧版自定义配色与可编辑的内置配色 |
+| ttsVoice / ttsRate | string / number | 发音设置 |
 | enabled | boolean | 扩展开关 |
-| theme | string | 界面主题 |
-| colorTheme | string | 配色方案 |
-| siteMode | string | 站点模式 |
-| excludedSites | string[] | 排除站点 |
-| allowedSites | string[] | 允许站点 |
+| siteMode / excludedSites / allowedSites | string / string[] | 站点规则 |
+| totalWords / todayWords / lastResetDate | number / string | 统计与跨日重置 |
+| cacheHits / cacheMisses | number | 缓存命中统计 |
+
+### chrome.storage.local（词表、缓存与用量）
+
+| 键名 | 类型 | 说明 |
+|------|------|------|
 | learnedWords | LearnedWord[] | 已学会词汇 |
 | memorizeList | MemorizeWord[] | 需记忆词汇 |
-| totalWords | number | 累计接触词汇 |
-| todayWords | number | 今日接触词汇 |
-| cacheHits | number | 缓存命中次数 |
-| cacheMisses | number | 缓存未命中次数 |
-
-### chrome.storage.local（本地存储，容量大）
-
-| 键名 | 类型 | 说明 |
-|------|------|------|
 | vocabmeld_word_cache | CacheItem[] | 词汇缓存 |
+| endpointUsage | object | 各节点最近一分钟的请求时间戳 |
+
+词表放在 local 是为了避开 sync 的 8 KB 限制；升级时后台把 sync 里的旧词表合并到 local，写入成功后才删除旧数据。
 
 ---
 
 ## 性能优化策略
 
-### 1. 视口优先处理
-
-```javascript
-function getPageSegments(viewportOnly = false, margin = 500) {
-  if (viewportOnly) {
-    const viewportTop = window.scrollY - margin;
-    const viewportBottom = window.scrollY + window.innerHeight + margin;
-    // 只处理视口范围内的元素
-  }
-}
-```
-
-### 2. Intersection Observer 懒加载
-
-```javascript
-const observer = new IntersectionObserver((entries) => {
-  entries.forEach(entry => {
-    if (entry.isIntersecting) {
-      pendingContainers.add(entry.target);
-      scheduleProcessing();
-    }
-  });
-}, { rootMargin: '300px' });
-```
-
-### 3. 防抖处理 DOM 变化
-
-```javascript
-const mutationObserver = new MutationObserver(
-  debounce((mutations) => {
-    // 处理 DOM 变化
-  }, 500)
-);
-```
-
-### 4. 并发控制
-
-```javascript
-const MAX_CONCURRENT = 3;  // 最多 3 个段落同时处理
-const processingQueue = [];
-
-async function processWithConcurrency(segments) {
-  const results = [];
-  for (let i = 0; i < segments.length; i += MAX_CONCURRENT) {
-    const batch = segments.slice(i, i + MAX_CONCURRENT);
-    const batchResults = await Promise.all(batch.map(processSegment));
-    results.push(...batchResults);
-  }
-  return results;
-}
-```
-
-### 5. 缓存优先策略
-
-```javascript
-async function processSegment(segment) {
-  // 1. 先检查缓存
-  const { cached, uncached } = cache.checkWords(words, sourceLang, targetLang);
-  
-  // 2. 立即应用缓存结果
-  if (cached.size > 0) {
-    applyReplacements(segment.element, Array.from(cached.entries()));
-  }
-  
-  // 3. 异步处理未缓存词汇
-  if (uncached.length > 0) {
-    const newWords = await translateWords(uncached);
-    applyReplacements(segment.element, newWords);
-  }
-}
-```
-
-### 6. 指纹去重
-
-```javascript
-const processedFingerprints = new Set();
-
-function shouldProcess(segment) {
-  if (processedFingerprints.has(segment.fingerprint)) {
-    return false;
-  }
-  processedFingerprints.add(segment.fingerprint);
-  return true;
-}
-```
+1. **视口优先**：IntersectionObserver 提前 500px 开始加载，只处理看得见的容器
+2. **DOM 变化防抖**：MutationObserver 回调防抖 500ms，并带 2 秒的最大等待，避免频繁变化的页面永远不执行
+3. **请求节奏**：每个请求最多 5 个段落、间隔 1 秒，并按语言分组，减少请求数同时不触发速率限制
+4. **缓存优先**：先应用缓存命中的词，未缓存的词异步补齐，不阻塞页面
+5. **指纹去重**：同一段文本只处理一次
+6. **串行写入**：词表、缓存与统计的写入都经后台队列，多标签页并发不会互相覆盖
+7. **统计批量写**：统计先在内存累加，约 2 秒写一次，降低 sync 写入频率
 
 ---
 
@@ -655,34 +280,24 @@ function shouldProcess(segment) {
 
 ### 环境要求
 
-- Chrome 浏览器 88+
-- Node.js 16+（用于构建）
+- Chrome 88+
+- Node.js 18+（测试与打包前检查）
 
 ### 本地调试
 
 1. 打开 `chrome://extensions/`
-2. 开启"开发者模式"
-3. 点击"加载已解压的扩展程序"
-4. 选择项目根目录
+2. 开启开发者模式
+3. 点击加载已解压的扩展程序，选择项目根目录
 
 ### 修改后刷新
 
-1. 修改 `content.js` / `popup.js` / `options.js` 后：
-   - 在 `chrome://extensions/` 点击刷新按钮
-   - 刷新目标页面
-
-2. 修改 `background.js` 后：
-   - 在 `chrome://extensions/` 点击刷新按钮
-
-3. 修改 CSS 后：
-   - 刷新目标页面即可
+- 修改 `js/content.js`、`js/popup.js`、`js/options.js`：在扩展页点击刷新，再刷新目标页面
+- 修改 `js/background.js`：在扩展页点击刷新
+- 修改 CSS：刷新目标页面即可
 
 ### 调试技巧
 
 ```javascript
-// 在 content script 中
-console.log('[VocabMeld] Debug info:', data);
-
 // 查看缓存
 chrome.storage.local.get('vocabmeld_word_cache', console.log);
 
@@ -693,8 +308,12 @@ chrome.storage.sync.get(null, console.log);
 ### 构建发布
 
 ```bash
-npm run build  # 生成 dist/ 目录
+npm test         # 回归测试
+npm run build    # 打包前检查：manifest 引用、页面引用、脚本语法
+npm run icons    # 生成图标生成器页面（可选，生成后请删除）
 ```
+
+上传商店时把项目目录打成 zip，并排除 README、TECHNICAL.md、assets/、tests/、scripts/ 与 .gitignore：扩展运行时不加载它们，留着只会增大包体。
 
 ---
 
@@ -702,12 +321,11 @@ npm run build  # 生成 dist/ 目录
 
 | 权限 | 用途 |
 |------|------|
-| `storage` | 保存用户设置和学习数据 |
+| `storage` | 保存设置、词表与缓存 |
 | `activeTab` | 获取当前标签页信息 |
-| `scripting` | 在网页中注入翻译功能 |
-| `contextMenus` | 提供右键菜单功能 |
-| `tts` | 单词发音功能 |
-| `host_permissions: all_urls` | 在所有网站上提供翻译服务 |
+| `contextMenus` | 右键菜单：添加到需记忆列表、处理当前页面 |
+| `tts` | 单词发音 |
+| `host_permissions: <all_urls>` | 在所有网站上提供翻译 |
 
 ---
 
@@ -715,111 +333,32 @@ npm run build  # 生成 dist/ 目录
 
 ### API 请求代理
 
-Content Script 无法直接发起跨域请求，通过 Background Script 代理：
+content script 只发送请求体，端点与密钥由后台从存储里取，页面无法指定任意地址：
 
 ```javascript
 // content.js
-chrome.runtime.sendMessage({
-  action: 'apiRequest',
-  endpoint: config.apiEndpoint,
-  apiKey: config.apiKey,
-  body: requestBody
-}, (response) => {
-  if (response.success) {
-    // 处理响应
-  }
+chrome.runtime.sendMessage({ action: 'apiRequest', body }, response => {
+  if (response.success) { /* 处理 response.data */ }
 });
 
-// background.js
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === 'apiRequest') {
-    fetch(message.endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${message.apiKey}`
-      },
-      body: JSON.stringify(message.body)
-    })
-    .then(res => res.json())
-    .then(data => sendResponse({ success: true, data }))
-    .catch(error => sendResponse({ success: false, error: error.message }));
-    return true;  // 保持消息通道打开
-  }
-});
+// background.js：轮询挑节点、记录用量，失败时换节点重试
 ```
 
-### 动态主题应用
+节点选择与用量记录串行执行，避免并发请求同时读写用量而超出 QPM；节点被删除后，它的用量记录会在下一次记录时清掉。
 
-```javascript
-function applyColorTheme(themeId, customTheme) {
-  const theme = BUILT_IN_THEMES[themeId] || BUILT_IN_THEMES.default;
-  
-  let styleEl = document.getElementById('vocabmeld-theme-style');
-  if (!styleEl) {
-    styleEl = document.createElement('style');
-    styleEl.id = 'vocabmeld-theme-style';
-    document.head.appendChild(styleEl);
-  }
-  
-  styleEl.textContent = `
-    .vocabmeld-translated {
-      border-bottom: ${theme.underlineWidth} ${theme.underlineStyle} ${theme.underline} !important;
-    }
-    .vocabmeld-translated:hover {
-      background: ${theme.hoverBg} !important;
-    }
-    .vocabmeld-tooltip .vocabmeld-tooltip-word {
-      color: ${theme.tooltipWord} !important;
-    }
-  `;
-}
-```
+节点地址可以填完整接口地址，也可以只填到版本段的基础地址（例如 `https://dashscope.aliyuncs.com/compatible-mode/v1`）：请求时由 `resolveApiEndpoint()` 补上 `/chat/completions`。旧版存储里的完整地址原样使用，其他自定义路径不改写。Gemini 的模型名在 URL 里，由 `resolveGeminiEndpoint()` 按节点配置的模型生成。
 
-### 悬浮卡片实现
+### 通用 fetch 代理
 
-```javascript
-function createTooltip() {
-  const tooltip = document.createElement('div');
-  tooltip.className = 'vocabmeld-tooltip';
-  tooltip.innerHTML = `
-    <div class="vocabmeld-tooltip-header">
-      <span class="vocabmeld-tooltip-word"></span>
-      <span class="vocabmeld-tooltip-badge"></span>
-    </div>
-    <div class="vocabmeld-tooltip-phonetic"></div>
-    <div class="vocabmeld-tooltip-dict"></div>
-    <div class="vocabmeld-tooltip-actions">
-      <button class="vocabmeld-btn-learned">已学会</button>
-      <button class="vocabmeld-btn-retranslate">重试</button>
-    </div>
-  `;
-  document.body.appendChild(tooltip);
-  return tooltip;
-}
+词典请求走后台 `fetchProxy`，只允许 HTTPS 的 dict.youdao.com 与 en.wiktionary.org，其他地址一律拒绝。
 
-// 显示卡片（带延迟隐藏防抖）
-function showTooltip(element) {
-  clearTimeout(tooltipHideTimeout);
-  
-  const rect = element.getBoundingClientRect();
-  tooltip.style.left = `${rect.left + window.scrollX}px`;
-  tooltip.style.top = `${rect.bottom + window.scrollY + 8}px`;
-  
-  // 填充数据
-  tooltip.querySelector('.vocabmeld-tooltip-word').textContent = 
-    element.getAttribute('data-translation');
-  // ...
-  
-  tooltip.classList.add('visible');
-}
+### 存储串行队列与恢复
 
-function hideTooltip() {
-  tooltipHideTimeout = setTimeout(() => {
-    tooltip.classList.remove('visible');
-  }, 200);
-}
-```
+`queueStorageMutation()` 把词表、缓存、统计的写入排成队列。备份恢复 `restoreData` 只接受来自扩展页面的请求，并且只写入白名单里的键。
+
+### 动态主题
+
+`applyColorTheme()` 往页面注入一个 style 元素。波浪下划线用 `text-decoration` 实现，因为 `border-style` 不支持 wavy；主色不是 `#rrggbb` 时，渐变终点色保持原值，不会算出无效颜色。
 
 ---
 

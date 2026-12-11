@@ -16,6 +16,101 @@ function getLocalDateString(date = new Date()) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+// Serialize shared read-modify-write operations across content scripts.
+let storageMutationQueue = Promise.resolve();
+
+function queueStorageMutation(operation) {
+  const result = storageMutationQueue.then(operation);
+  storageMutationQueue = result.catch(() => {});
+  return result;
+}
+
+function readStorage(area, keys) {
+  return new Promise((resolve, reject) => {
+    chrome.storage[area].get(keys, result => {
+      const error = chrome.runtime.lastError;
+      if (error) reject(new Error(error.message));
+      else resolve(result || {});
+    });
+  });
+}
+
+function writeStorage(area, items) {
+  return new Promise((resolve, reject) => {
+    chrome.storage[area].set(items, () => {
+      const error = chrome.runtime.lastError;
+      if (error) reject(new Error(error.message));
+      else resolve();
+    });
+  });
+}
+
+async function mutateWordList({ list, operation, item, word }) {
+  if (!['learnedWords', 'memorizeList'].includes(list) ||
+      !['add', 'remove', 'clear'].includes(operation)) {
+    throw new Error('Invalid word list operation');
+  }
+  const result = await readStorage('local', list);
+  const existing = Array.isArray(result[list]) ? result[list] : [];
+  let updated = existing;
+  const normalize = value => typeof value === 'string' ? value.toLowerCase() : '';
+  if (operation === 'add') {
+    const identity = list === 'learnedWords' ? item?.original : item?.word;
+    if (!item || typeof item !== 'object' || typeof identity !== 'string' || !identity.trim()) {
+      throw new Error('Invalid word list item');
+    }
+    const duplicate = existing.some(entry => list === 'learnedWords'
+      ? normalize(entry?.original) === normalize(item.original) ||
+        (item.word && normalize(entry?.word) === normalize(item.word))
+      : normalize(entry?.word) === normalize(item.word));
+    if (!duplicate) updated = [...existing, item];
+  } else if (operation === 'remove') {
+    if (typeof word !== 'string' || !word) throw new Error('Invalid word');
+    const target = normalize(word);
+    updated = existing.filter(entry => normalize(entry?.original) !== target && normalize(entry?.word) !== target);
+  } else {
+    updated = [];
+  }
+  if (updated !== existing) await writeStorage('local', { [list]: updated });
+  return updated;
+}
+
+async function mergeWordCache({ entries, maxSize }) {
+  if (!Array.isArray(entries)) throw new Error('Invalid cache entries');
+  const result = await readStorage('local', 'vocabmeld_word_cache');
+  const merged = new Map();
+  for (const item of Array.isArray(result.vocabmeld_word_cache) ? result.vocabmeld_word_cache : []) {
+    if (item?.key) merged.set(item.key, item);
+  }
+  for (const item of entries) {
+    if (!item || typeof item.key !== 'string' || !item.key) continue;
+    merged.delete(item.key);
+    merged.set(item.key, item);
+  }
+  const limit = Number.isInteger(maxSize) && maxSize > 0 ? maxSize : 2000;
+  while (merged.size > limit) merged.delete(merged.keys().next().value);
+  const cache = Array.from(merged.values());
+  await writeStorage('local', { vocabmeld_word_cache: cache });
+  return cache;
+}
+
+async function addStats({ delta }) {
+  if (!delta || typeof delta !== 'object') throw new Error('Invalid statistics');
+  const keys = ['totalWords', 'todayWords', 'lastResetDate', 'cacheHits', 'cacheMisses'];
+  const current = await readStorage('sync', keys);
+  const today = getLocalDateString();
+  const increment = key => Number.isFinite(delta[key]) && delta[key] >= 0 ? delta[key] : 0;
+  const updated = {
+    totalWords: (current.totalWords || 0) + increment('newWords'),
+    todayWords: (current.lastResetDate === today ? current.todayWords || 0 : 0) + increment('newWords'),
+    lastResetDate: today,
+    cacheHits: (current.cacheHits || 0) + increment('cacheHits'),
+    cacheMisses: (current.cacheMisses || 0) + increment('cacheMisses')
+  };
+  await writeStorage('sync', updated);
+  return updated;
+}
+
 // 带超时的 fetch，避免请求无限挂起
 async function fetchWithTimeout(url, options = {}, timeoutMs = API_TIMEOUT_MS) {
   try {
@@ -42,6 +137,61 @@ function sendMessageToTab(tabId, message) {
   chrome.tabs.sendMessage(tabId, message).catch(() => {
     console.log('[VocabMeld] Content script not available in this tab');
   });
+}
+
+// 把基础地址补成完整的 OpenAI 兼容接口地址。
+// 旧版存储里保存的完整地址保持原样，基础地址（空路径或以版本段结尾）自动补上 /chat/completions，
+// 其他自定义路径不动，避免把代理服务的特殊路径改坏。
+function resolveApiEndpoint(endpoint) {
+  const raw = String(endpoint || '').trim();
+  if (!raw || isGeminiApi(raw)) return raw;
+
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return raw;
+  }
+
+  const path = url.pathname.replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(path)) {
+    url.pathname = path;
+    return url.href;
+  }
+
+  if (!path || /\/v\d[\w.]*$/i.test(path)) {
+    url.pathname = `${path}/chat/completions`;
+    return url.href;
+  }
+
+  return raw;
+}
+
+// Gemini 的模型名在 URL 里：基础地址补上 models/<模型>:generateContent，
+// 完整地址则保留动作后缀（如 :streamGenerateContent）并以节点配置的模型为准。
+function resolveGeminiEndpoint(endpoint, model) {
+  const raw = String(endpoint || '').trim();
+  if (!raw) return raw;
+
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return raw;
+  }
+
+  const path = url.pathname.replace(/\/+$/, '');
+  const modelName = String(model || '').trim();
+  const match = path.match(/^(.*?)\/models\/([^/:]+)(:.*)?$/i);
+
+  if (match) {
+    if (!modelName || match[2] === modelName) return raw;
+    url.pathname = `${match[1]}/models/${modelName}${match[3] || ':generateContent'}`;
+    return url.href;
+  }
+
+  url.pathname = `${path}/models/${modelName || 'gemini-2.5-flash'}:generateContent`;
+  return url.href;
 }
 
 // 检测是否是 Gemini API
@@ -145,7 +295,7 @@ async function getAvailableEndpoints() {
           if (!ep.enabled) return false;
 
           const epUsage = usage[ep.id] || { requests: [] };
-          const recentRequests = (epUsage.requests || []).filter(t => t > windowStart).length;
+          const recentRequests = (Array.isArray(epUsage.requests) ? epUsage.requests : []).filter(t => t > windowStart).length;
 
           // 如果 qpm 为 0 表示不限速
           if (ep.qpm === 0) return true;
@@ -168,21 +318,27 @@ function selectNextEndpoint(available) {
 }
 
 // 记录节点使用
-async function recordEndpointUsage(endpointId) {
+async function recordEndpointUsage(endpointId, validIds) {
   return new Promise((resolve) => {
     chrome.storage.local.get('endpointUsage', (result) => {
-      const usage = result.endpointUsage || {};
+      const usage = result.endpointUsage && typeof result.endpointUsage === 'object' ? result.endpointUsage : {};
       const now = Date.now();
       const windowStart = now - 60000;
 
-      if (!usage[endpointId]) {
+      // 删除已不存在节点的用量记录，避免 storage 里长期堆积
+      if (Array.isArray(validIds)) {
+        for (const id of Object.keys(usage)) {
+          if (!validIds.includes(id)) delete usage[id];
+        }
+      }
+
+      if (!usage[endpointId] || typeof usage[endpointId] !== 'object') {
         usage[endpointId] = { requests: [] };
       }
 
       // 清理过期记录并添加新记录
-      usage[endpointId].requests = usage[endpointId].requests
-        .filter(t => t > windowStart)
-        .concat([now]);
+      const requests = Array.isArray(usage[endpointId].requests) ? usage[endpointId].requests : [];
+      usage[endpointId].requests = requests.filter(t => t > windowStart).concat([now]);
 
       chrome.storage.local.set({ endpointUsage: usage }, resolve);
     });
@@ -194,10 +350,12 @@ let endpointLock = Promise.resolve();
 
 function acquireEndpoint(triedEndpoints) {
   const run = endpointLock.then(async () => {
-    const { available } = await getAvailableEndpoints();
+    const { endpoints, available } = await getAvailableEndpoints();
     const remaining = available.filter(ep => !triedEndpoints.has(ep.id));
     const endpoint = selectNextEndpoint(remaining);
-    if (endpoint) await recordEndpointUsage(endpoint.id);
+    if (endpoint) {
+      await recordEndpointUsage(endpoint.id, Array.isArray(endpoints) ? endpoints.map(ep => ep.id) : undefined);
+    }
     return endpoint;
   });
   endpointLock = run.catch(() => {});
@@ -252,10 +410,8 @@ chrome.runtime.onInstalled.addListener((details) => {
   
   // 设置默认配置
   if (details.reason === 'install') {
+    // 不写旧版 apiEndpoint/apiKey/modelName：设置页首次打开时会据此创建完整的预设节点列表
     chrome.storage.sync.set({
-      apiEndpoint: 'https://api.deepseek.com/chat/completions',
-      apiKey: '',
-      modelName: 'deepseek-chat',
       nativeLanguage: 'zh-CN',
       targetLanguage: 'en',
       difficultyLevel: 'B1',
@@ -278,47 +434,42 @@ chrome.runtime.onInstalled.addListener((details) => {
     chrome.storage.local.set({ learnedWords: [], memorizeList: [] });
   }
   
-  // 更新时迁移：将 sync 中的词汇列表迁移到 local
+  // 迁移与词表操作使用同一队列，只有写入成功后才删除旧数据。
   if (details.reason === 'update') {
-    chrome.storage.sync.get(['learnedWords', 'memorizeList'], (syncResult) => {
-      chrome.storage.local.get(['learnedWords', 'memorizeList'], (localResult) => {
-        const updates = {};
-        const toRemove = [];
-        
-        // 迁移 learnedWords
-        if (syncResult.learnedWords && syncResult.learnedWords.length > 0) {
-          const localWords = localResult.learnedWords || [];
-          const mergedMap = new Map();
-          [...localWords, ...syncResult.learnedWords].forEach(w => {
-            const key = w.original || w.word;
-            if (!mergedMap.has(key)) mergedMap.set(key, w);
-          });
-          updates.learnedWords = Array.from(mergedMap.values());
-          toRemove.push('learnedWords');
+    queueStorageMutation(async () => {
+      const keys = ['learnedWords', 'memorizeList'];
+      const syncResult = await readStorage('sync', keys);
+      const localResult = await readStorage('local', keys);
+      const updates = {};
+      const toRemove = [];
+
+      for (const key of keys) {
+        const oldList = Array.isArray(syncResult[key]) ? syncResult[key] : [];
+        if (!oldList.length) continue;
+        const current = Array.isArray(localResult[key]) ? localResult[key] : [];
+        const merged = new Map();
+        for (const item of [...current, ...oldList]) {
+          const identity = key === 'learnedWords' ? item?.original || item?.word : item?.word;
+          const mergeKey = identity || Symbol();
+          if (!merged.has(mergeKey)) merged.set(mergeKey, item);
         }
-        
-        // 迁移 memorizeList
-        if (syncResult.memorizeList && syncResult.memorizeList.length > 0) {
-          const localList = localResult.memorizeList || [];
-          const mergedMap = new Map();
-          [...localList, ...syncResult.memorizeList].forEach(w => {
-            if (!mergedMap.has(w.word)) mergedMap.set(w.word, w);
-          });
-          updates.memorizeList = Array.from(mergedMap.values());
-          toRemove.push('memorizeList');
-        }
-        
-        if (Object.keys(updates).length > 0) {
-          chrome.storage.local.set(updates, () => {
-            chrome.storage.sync.remove(toRemove, () => {
-              console.log('[VocabMeld] Migrated word lists from sync to local');
-            });
-          });
-        }
+        updates[key] = Array.from(merged.values());
+        toRemove.push(key);
+      }
+      if (!toRemove.length) return;
+
+      await writeStorage('local', updates);
+      await new Promise((resolve, reject) => {
+        chrome.storage.sync.remove(toRemove, () => {
+          const error = chrome.runtime.lastError;
+          if (error) reject(new Error(error.message));
+          else resolve();
+        });
       });
-    });
+      console.log('[VocabMeld] Migrated word lists from sync to local');
+    }).catch(error => console.error('[VocabMeld] Word list migration failed:', error.message));
   }
-  
+
   // 创建右键菜单
   createContextMenus();
 });
@@ -369,6 +520,66 @@ chrome.commands.onCommand.addListener((command, tab) => {
 
 // 消息处理
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.action === 'restoreData') {
+    const extensionOrigin = chrome.runtime.getURL('');
+    if (!sender.url || !sender.url.startsWith(extensionOrigin)) {
+      sendResponse({ success: false, error: 'Restore is only available from extension pages' });
+      return false;
+    }
+    queueStorageMutation(async () => {
+      const syncKeys = new Set([
+        'apiEndpoints', 'apiEndpoint', 'apiKey', 'modelName', 'apiConfigs', 'currentApiConfig',
+        'nativeLanguage', 'targetLanguage', 'difficultyLevel', 'difficultyRange', 'intensity',
+        'processMode', 'autoProcess', 'showPhonetic', 'dictionaryType', 'showAddMemorize',
+        'cacheMaxSize', 'translationStyle', 'theme', 'colorTheme', 'customTheme', 'customizedThemes',
+        'ttsVoice', 'ttsRate', 'siteMode', 'excludedSites', 'allowedSites',
+        'totalWords', 'todayWords', 'lastResetDate', 'cacheHits', 'cacheMisses'
+      ]);
+      const localKeys = new Set(['learnedWords', 'memorizeList', 'vocabmeld_word_cache']);
+      const syncUpdates = message.syncUpdates;
+      const localUpdates = message.localUpdates;
+      if (!syncUpdates || typeof syncUpdates !== 'object' || Array.isArray(syncUpdates) ||
+          !localUpdates || typeof localUpdates !== 'object' || Array.isArray(localUpdates) ||
+          Object.keys(syncUpdates).some(key => !syncKeys.has(key)) ||
+          Object.keys(localUpdates).some(key => !localKeys.has(key) || !Array.isArray(localUpdates[key]))) {
+        throw new Error('Invalid restore data');
+      }
+      if (Object.keys(syncUpdates).length) await writeStorage('sync', syncUpdates);
+      if (Object.keys(localUpdates).length) {
+        try {
+          await writeStorage('local', localUpdates);
+        } catch (error) {
+          const prefix = Object.keys(syncUpdates).length ? '同步配置已恢复，本地数据恢复失败' : '本地数据恢复失败';
+          throw new Error(`${prefix}: ${error.message}`);
+        }
+      }
+    }).then(() => sendResponse({ success: true }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
+  }
+  if (message.action === 'mutateWordList' || message.action === 'mergeWordCache' ||
+      message.action === 'addStats' || message.action === 'removeWordCache' || message.action === 'resetStats') {
+    queueStorageMutation(async () => {
+      if (message.action === 'mutateWordList') return { list: await mutateWordList(message) };
+      if (message.action === 'mergeWordCache') return { cache: await mergeWordCache(message) };
+      if (message.action === 'addStats') return { stats: await addStats(message) };
+      if (message.action === 'resetStats') {
+        const stats = message.todayOnly
+          ? { todayWords: 0, lastResetDate: getLocalDateString() }
+          : { totalWords: 0, todayWords: 0, lastResetDate: getLocalDateString(), cacheHits: 0, cacheMisses: 0 };
+        await writeStorage('sync', stats);
+        return { stats };
+      }
+      if (typeof message.key !== 'string' || !message.key) throw new Error('Invalid cache key');
+      const result = await readStorage('local', 'vocabmeld_word_cache');
+      const cache = (Array.isArray(result.vocabmeld_word_cache) ? result.vocabmeld_word_cache : [])
+        .filter(item => item?.key !== message.key);
+      await writeStorage('local', { vocabmeld_word_cache: cache });
+      return { cache };
+    }).then(result => sendResponse({ success: true, ...result }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
+  }
   // 语音合成
   if (message.action === 'speak') {
     const text = message.text;
@@ -449,14 +660,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  // 发送 API 请求（指定节点，不使用轮询）
-  if (message.action === 'apiRequestDirect') {
-    callApi(message.endpoint, message.apiKey, message.body)
-      .then(data => sendResponse({ success: true, data }))
-      .catch(error => sendResponse({ success: false, error: error.message }));
-    return true;
-  }
-  
   // 通用 fetch 代理（用于第三方 API，避免 CORS）
   if (message.action === 'fetchProxy') {
     if (!isAllowedProxyUrl(message.url)) {
@@ -473,43 +676,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   
-  // 获取统计数据
+  // 统计读取和跨日重置与增量写入共用队列。
   if (message.action === 'getStats') {
-    chrome.storage.sync.get([
-      'totalWords', 'todayWords', 'lastResetDate',
-      'cacheHits', 'cacheMisses'
-    ], (syncResult) => {
-      // 从 local 获取词汇列表
-      chrome.storage.local.get(['learnedWords', 'memorizeList'], (localResult) => {
-        // 检查是否需要重置今日统计
-        const today = getLocalDateString();
-        if (syncResult.lastResetDate !== today) {
-          syncResult.todayWords = 0;
-          syncResult.lastResetDate = today;
-          chrome.storage.sync.set({ todayWords: 0, lastResetDate: today });
-        }
-        
-        sendResponse({
-          totalWords: syncResult.totalWords || 0,
-          todayWords: syncResult.todayWords || 0,
-          learnedCount: (localResult.learnedWords || []).length,
-          memorizeCount: (localResult.memorizeList || []).length,
-          cacheHits: syncResult.cacheHits || 0,
-          cacheMisses: syncResult.cacheMisses || 0
-        });
-      });
-    });
+    queueStorageMutation(async () => {
+      const keys = ['totalWords', 'todayWords', 'lastResetDate', 'cacheHits', 'cacheMisses'];
+      const syncResult = await readStorage('sync', keys);
+      const localResult = await readStorage('local', ['learnedWords', 'memorizeList']);
+      const today = getLocalDateString();
+      if (syncResult.lastResetDate !== today) {
+        syncResult.todayWords = 0;
+        syncResult.lastResetDate = today;
+        await writeStorage('sync', { todayWords: 0, lastResetDate: today });
+      }
+      return {
+        totalWords: syncResult.totalWords || 0,
+        todayWords: syncResult.todayWords || 0,
+        learnedCount: Array.isArray(localResult.learnedWords) ? localResult.learnedWords.length : 0,
+        memorizeCount: Array.isArray(localResult.memorizeList) ? localResult.memorizeList.length : 0,
+        cacheHits: syncResult.cacheHits || 0,
+        cacheMisses: syncResult.cacheMisses || 0
+      };
+    }).then(sendResponse)
+      .catch(error => sendResponse({ success: false, error: error.message }));
     return true;
   }
-  
+
   // 获取缓存统计
   if (message.action === 'getCacheStats') {
     chrome.storage.sync.get('cacheMaxSize', (syncResult) => {
       const maxSize = syncResult.cacheMaxSize || 2000;
       chrome.storage.local.get('vocabmeld_word_cache', (result) => {
-        const cache = result.vocabmeld_word_cache || [];
+        const cache = result.vocabmeld_word_cache;
         sendResponse({
-          size: cache.length,
+          size: Array.isArray(cache) ? cache.length : 0,
           maxSize: maxSize
         });
       });
@@ -519,27 +718,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   
   // 清空缓存
   if (message.action === 'clearCache') {
-    chrome.storage.local.remove('vocabmeld_word_cache', () => {
-      chrome.storage.sync.set({ cacheHits: 0, cacheMisses: 0 }, () => {
-        sendResponse({ success: true });
-      });
-    });
+    queueStorageMutation(async () => {
+      await writeStorage('local', { vocabmeld_word_cache: [] });
+      await writeStorage('sync', { cacheHits: 0, cacheMisses: 0 });
+    }).then(() => sendResponse({ success: true }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
     return true;
   }
   
   // 清空已学会词汇
   if (message.action === 'clearLearnedWords') {
-    chrome.storage.local.set({ learnedWords: [] }, () => {
-      sendResponse({ success: true });
-    });
+    queueStorageMutation(() => mutateWordList({ list: 'learnedWords', operation: 'clear' }))
+      .then(() => sendResponse({ success: true }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
     return true;
   }
   
   // 清空需记忆列表
   if (message.action === 'clearMemorizeList') {
-    chrome.storage.local.set({ memorizeList: [] }, () => {
-      sendResponse({ success: true });
-    });
+    queueStorageMutation(() => mutateWordList({ list: 'memorizeList', operation: 'clear' }))
+      .then(() => sendResponse({ success: true }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
     return true;
   }
 });
@@ -554,7 +753,7 @@ async function callApi(endpoint, apiKey, body) {
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
-  const response = await fetchWithTimeout(endpoint, {
+  const response = await fetchWithTimeout(resolveApiEndpoint(endpoint), {
     method: 'POST',
     headers,
     body: JSON.stringify(body)
@@ -573,7 +772,7 @@ async function callGeminiApi(endpoint, apiKey, body) {
   const geminiBody = convertToGeminiFormat(body);
 
   // 通过请求头传递 API Key，避免密钥出现在 URL 和日志中
-  const response = await fetchWithTimeout(endpoint, {
+  const response = await fetchWithTimeout(resolveGeminiEndpoint(endpoint, body?.model), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
     body: JSON.stringify(geminiBody)
@@ -593,13 +792,13 @@ async function testApiConnection(endpoint, apiKey, model) {
   try {
     // Gemini API 使用不同的测试方式
     if (isGeminiApi(endpoint)) {
-      return testGeminiApiConnection(endpoint, apiKey);
+      return testGeminiApiConnection(endpoint, apiKey, model);
     }
 
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
-    const response = await fetchWithTimeout(endpoint, {
+    const response = await fetchWithTimeout(resolveApiEndpoint(endpoint), {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -627,9 +826,9 @@ async function testApiConnection(endpoint, apiKey, model) {
 }
 
 // 测试 Gemini API 连接
-async function testGeminiApiConnection(endpoint, apiKey) {
+async function testGeminiApiConnection(endpoint, apiKey, model) {
   try {
-    const response = await fetchWithTimeout(endpoint, {
+    const response = await fetchWithTimeout(resolveGeminiEndpoint(endpoint, model), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({

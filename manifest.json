@@ -53,11 +53,5 @@
       },
       "description": "__MSG_commandToggleTranslation__"
     }
-  },
-  "web_accessible_resources": [
-    {
-      "resources": ["icons/*", "css/*"],
-      "matches": ["<all_urls>"]
-    }
-  ]
+  }
 }
